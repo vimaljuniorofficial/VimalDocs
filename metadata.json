@@ -1,0 +1,6 @@
+{
+  "name": "Vimal Docs",
+  "description": "Private personal document locker with encrypted passcode access, offline IndexedDB vault, previewer, folders, backups, and protected sharing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
