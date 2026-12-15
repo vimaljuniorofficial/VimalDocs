@@ -1850,11 +1850,83 @@ async function applyMergedVault(res, notify = false) {
   await kvSet('categories', state.categories);
   await kvSet('shares', state.shares);
   await kvSet('settings', state.settings);
+  const keepIds = new Set(state.docs.map(d => d.id));
+  const existingDocs = await dbAll('docs');
+  for (const old of existingDocs) {
+    if (!keepIds.has(old.id)) {
+      await dbDel('docs', old.id);
+      await dbDel('blobs', old.id);
+    }
+  }
   for (const d of state.docs) await dbPut('docs', d);
   state.cloudSyncAt = res.syncedAt;
   if (notify) toast('Synced with Realtime Database', 'ok');
   updateCloudBtn();
   if (state.authed) render();
+  hydrateCloudThumbnails();
+}
+let _hydratingThumbs = false;
+async function hydrateCloudThumbnails() {
+  if (_hydratingThumbs) return;
+  const api = rtdbApi();
+  const vid = state.settings.vaultId;
+  if (!api || !vid || !api.fetchFileThumb) return;
+  const candidates = state.docs.filter(d => !d.thumb && !d.deletedAt && ['JPG','JPEG','PNG','WEBP'].includes((d.ext || '').toUpperCase()));
+  if (!candidates.length) return;
+  _hydratingThumbs = true;
+  try {
+    let changed = false;
+    for (const d of candidates) {
+      try {
+        const th = await api.fetchFileThumb(vid, d.id);
+        if (th) {
+          d.thumb = th;
+          await dbPut('docs', d);
+          changed = true;
+        }
+      } catch (_) {}
+    }
+    if (changed && state.authed) render();
+  } finally {
+    _hydratingThumbs = false;
+  }
+}
+let _pushingBlobs = false;
+async function syncMissingFileBlobs() {
+  if (_pushingBlobs) return;
+  const api = rtdbApi();
+  const vid = state.settings.vaultId;
+  if (!api || !vid || !api.hasFileData || !api.upsertFileData) return;
+  _pushingBlobs = true;
+  try {
+    for (const d of state.docs) {
+      if (d.cloudOnly || d.size > 10 * 1024 * 1024) continue;
+      const blob = await getBlob(d.id);
+      if (!blob || blob.size > 10 * 1024 * 1024) continue;
+      try {
+        const exists = await api.hasFileData(vid, d.id);
+        if (!exists) await api.upsertFileData(vid, d.id, blob, d.thumb || '');
+      } catch (_) {}
+    }
+  } finally {
+    _pushingBlobs = false;
+  }
+}
+async function ensureDocBlob(doc) {
+  if (!doc) return null;
+  let blob = await getBlob(doc.id);
+  if (blob) return blob;
+  const api = rtdbApi();
+  const vid = state.settings.vaultId;
+  if (!api || !vid || !api.fetchFileData) return null;
+  const res = await api.fetchFileData(vid, doc.id);
+  if (!res || !res.blob) return null;
+  await dbPut('blobs', res.blob, doc.id);
+  doc.cloudOnly = false;
+  if (res.thumb && !doc.thumb) doc.thumb = res.thumb;
+  else if (!doc.thumb) doc.thumb = await makeThumb(res.blob, (doc.ext || '').toLowerCase());
+  await dbPut('docs', doc);
+  return res.blob;
 }
 function startRtdbLive() {
   const api = rtdbApi();
@@ -1882,6 +1954,7 @@ async function runRtdbSync(notify = false) {
     });
     await applyMergedVault(res, notify);
     startRtdbLive();
+    syncMissingFileBlobs();
   } catch (err) {
     console.error(err);
     if (notify) toast(err && err.message ? err.message : 'Sync failed', 'err');
@@ -2722,11 +2795,12 @@ function viewSettings() {
       </div>
       <div class="set-row">
         <div style="min-width:0;flex:1">
-          <div class="lbl">Vault Sync Key</div>
-          <div class="desc">Use this same key on your phone and computer to sync folders, categories, and document metadata in real time.</div>
+          <div class="lbl">Vault Sync Key &amp; Mobile Link</div>
+          <div class="desc">Open the sync link on your mobile browser (or enter this key) to sync folders, categories, and documents (up to 10 MB each) in real time.</div>
           <div class="mono" style="font-size:12px;margin-top:6px;padding:6px 10px;border-radius:8px;background:var(--soft-2);border:1px solid var(--line);word-break:break-all">${esc(vid)}</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn sm primary" data-action="rtdb-copy-link">${icon('link')} Copy sync link</button>
           <button type="button" class="btn sm" data-action="rtdb-copy-key">${icon('copy')} Copy key</button>
           <button type="button" class="btn sm" data-action="rtdb-link-key">${icon('key')} Enter key</button>
         </div>
@@ -2858,8 +2932,12 @@ function uniqueName(name, existing) {
 async function downloadDoc(id) {
   const d = state.docs.find(x => x.id === id);
   if (!d) return;
-  const blob = await getBlob(id);
-  if (!blob) return toast(d.cloudOnly ? 'Original file is on the device where it was uploaded' : 'File data missing', 'err');
+  let blob = await getBlob(id);
+  if (!blob) {
+    toast('Fetching file from Firebase…');
+    try { blob = await ensureDocBlob(d); } catch (_) { blob = null; }
+  }
+  if (!blob) return toast(d.size > 10 * 1024 * 1024 ? 'File exceeds 10 MB cloud sync limit; download from original device' : 'File data unavailable', 'err');
   downloadBlob(blob, d.name);
   logActivity('download', `Downloaded ${d.name}`);
   toast('Download started', 'ok');
@@ -2870,8 +2948,12 @@ async function downloadMany(ids) {
   const entries = [];
   for (const id of ids) {
     const d = state.docs.find(x => x.id === id);
-    const blob = await getBlob(id);
-    if (d && blob) entries.push({ name: uniqueName(d.name, entries), blob });
+    if (!d) continue;
+    let blob = await getBlob(id);
+    if (!blob) {
+      try { blob = await ensureDocBlob(d); } catch (_) { blob = null; }
+    }
+    if (blob) entries.push({ name: uniqueName(d.name, entries), blob });
   }
   if (!entries.length) return toast('Nothing to download', 'err');
   toast(`Packaging ${entries.length} file(s)…`);
@@ -2911,7 +2993,10 @@ async function purgeDoc(id) {
   await dbDel('docs', id);
   await dbDel('blobs', id);
   const api = rtdbApi();
-  if (api && state.settings.vaultId) rtdbRun(() => api.removeDoc(state.settings.vaultId, id));
+  if (api && state.settings.vaultId) {
+    rtdbRun(() => api.removeDoc(state.settings.vaultId, id));
+    if (api.removeFileData) rtdbRun(() => api.removeFileData(state.settings.vaultId, id));
+  }
   const removedShares = state.shares.filter(s => s.docId === id);
   state.docs = state.docs.filter(x => x.id !== id);
   state.shares = state.shares.filter(s => s.docId !== id);
@@ -2935,12 +3020,19 @@ async function restoreDoc(id) {
 async function duplicateDoc(id) {
   const d = state.docs.find(x => x.id === id);
   if (!d) return;
-  const blob = await getBlob(id);
+  let blob = await getBlob(id);
+  if (!blob) {
+    try { blob = await ensureDocBlob(d); } catch (_) { blob = null; }
+  }
   if (!blob) return toast('File data missing', 'err');
-  const copy = { ...d, id: uid(), name: 'Copy of ' + d.name, createdAt: Date.now(), openedAt: 0, deletedAt: null };
+  const copy = { ...d, id: uid(), name: 'Copy of ' + d.name, createdAt: Date.now(), openedAt: 0, deletedAt: null, cloudOnly: false };
   await dbPut('blobs', blob, copy.id);
   state.docs.push(copy);
   await saveDoc(copy);
+  const api = rtdbApi();
+  if (api && state.settings.vaultId && api.upsertFileData && blob.size <= 10 * 1024 * 1024) {
+    rtdbRun(() => api.upsertFileData(state.settings.vaultId, copy.id, blob, copy.thumb || ''));
+  }
   logActivity('copy', `Duplicated ${d.name}`);
   closeAllModals();
   render();
@@ -2957,8 +3049,13 @@ async function replaceDocFile(id, file) {
   const thumb = await makeThumb(blob, ext);
   await dbPut('blobs', blob, id);
   d.size = file.size; d.type = blob.type; d.ext = ext.toUpperCase();
-  d.thumb = thumb; d.name = file.name; d.updatedAt = Date.now();
+  d.thumb = thumb; d.name = file.name; d.updatedAt = Date.now(); d.cloudOnly = false;
   await saveDoc(d);
+  const api = rtdbApi();
+  if (api && state.settings.vaultId && api.upsertFileData) {
+    if (blob.size <= 10 * 1024 * 1024) rtdbRun(() => api.upsertFileData(state.settings.vaultId, d.id, blob, thumb || ''));
+    else if (api.removeFileData) rtdbRun(() => api.removeFileData(state.settings.vaultId, d.id));
+  }
   logActivity('replace', `Replaced ${d.name}`);
   closeAllModals();
   render();
@@ -3115,6 +3212,10 @@ async function handleFiles(fileList) {
       await dbPut('blobs', blob, doc.id);
       state.docs.push(doc);
       await saveDoc(doc);
+      const api = rtdbApi();
+      if (api && state.settings.vaultId && api.upsertFileData && blob.size <= 10 * 1024 * 1024) {
+        rtdbRun(() => api.upsertFileData(state.settings.vaultId, doc.id, blob, thumb || ''));
+      }
       used += file.size;
       added++;
       setProg(100, 'Done');
@@ -3318,12 +3419,20 @@ async function renderPdfInto(stage, blob, url) {
 async function loadPreviewContent(doc, modalEl) {
   const stage = $('#pvStage', modalEl);
   if (!stage) return;
-  const blob = await getBlob(doc.id);
+  let blob = await getBlob(doc.id);
+  if (!blob) {
+    stage.innerHTML = `<div class="modal" style="text-align:center;max-width:340px">
+      <div style="display:flex;justify-content:center;margin-bottom:12px">${sheetVisual(doc.ext)}</div>
+      <h3 style="font-size:15px">Loading from Firebase…</h3>
+      <p class="desc">Downloading synced file for preview.</p>
+    </div>`;
+    try { blob = await ensureDocBlob(doc); } catch (_) { blob = null; }
+  }
   if (!blob) {
     stage.innerHTML = `<div class="modal" style="text-align:center;max-width:360px">
       <div style="display:flex;justify-content:center;margin-bottom:14px">${sheetVisual(doc.ext)}</div>
-      <h3 style="font-size:16px">${doc.cloudOnly ? 'Synced metadata only' : 'File data missing'}</h3>
-      <p class="desc">${doc.cloudOnly ? 'This document record was synced via Firebase Realtime Database. Upload or open the original file on the device where it was added.' : 'The local file binary could not be loaded.'}</p>
+      <h3 style="font-size:16px">${doc.size > 10 * 1024 * 1024 ? 'File too large for cloud sync' : 'File data unavailable'}</h3>
+      <p class="desc">${doc.size > 10 * 1024 * 1024 ? 'Files over 10 MB are stored locally only; open this file on the device where it was uploaded.' : 'Could not load this file from local storage or Firebase Realtime Database.'}</p>
     </div>`;
     return;
   }
@@ -3888,7 +3997,10 @@ document.addEventListener('click', async e => {
       const api = rtdbApi();
       for (const d of trashed) {
         await dbDel('docs', d.id); await dbDel('blobs', d.id);
-        if (api && state.settings.vaultId) rtdbRun(() => api.removeDoc(state.settings.vaultId, d.id));
+        if (api && state.settings.vaultId) {
+          rtdbRun(() => api.removeDoc(state.settings.vaultId, d.id));
+          if (api.removeFileData) rtdbRun(() => api.removeFileData(state.settings.vaultId, d.id));
+        }
       }
       state.docs = state.docs.filter(d => !d.deletedAt);
       render(); toast('Trash emptied', 'ok');
@@ -3916,13 +4028,16 @@ document.addEventListener('click', async e => {
       render(); toast('Share removed', 'ok');
       break;
     }
-    case 'rtdb-open': navigate('settings'); break;
+    case 'rtdb-open': navigate('settings'); runRtdbSync(true); break;
     case 'rtdb-sync': await runRtdbSync(true); break;
+    case 'rtdb-copy-link': await copyText(location.origin + location.pathname + '?vault=' + ensureVaultId()); break;
     case 'rtdb-copy-key': await copyText(ensureVaultId()); break;
     case 'rtdb-link-key': {
-      const next = await promptModal('Enter Vault Sync Key', state.settings.vaultId || '', '24-64 character sync key');
+      const next = await promptModal('Enter Vault Sync Key or Sync Link', state.settings.vaultId || '', 'Paste 24-64 char key or sync link');
       if (next && next.trim()) {
-        const cleaned = next.trim();
+        let cleaned = next.trim();
+        const m = cleaned.match(/[?&#]vault=([a-zA-Z0-9_-]{24,64})/);
+        if (m) cleaned = m[1];
         const api = rtdbApi();
         const ok = api && api.isValidVaultId ? api.isValidVaultId(cleaned) : /^[a-zA-Z0-9_-]{24,64}$/.test(cleaned);
         if (!ok) return toast('Key must be 24–64 letters, numbers, - or _', 'err');
@@ -4121,6 +4236,13 @@ $('#lockSkip').addEventListener('click', async () => {
 
   const shareToken = new URLSearchParams(location.hash.replace(/^#/, '')).get('share');
   if (shareToken) { await renderSharePage(shareToken); return; }
+
+  const urlVault = new URLSearchParams(location.search).get('vault') || new URLSearchParams(location.hash.replace(/^#/, '')).get('vault');
+  if (urlVault && /^[a-zA-Z0-9_-]{24,64}$/.test(urlVault.trim())) {
+    state.settings.vaultId = urlVault.trim();
+    await kvSet('settings', state.settings);
+    try { history.replaceState(null, '', location.pathname); } catch (_) {}
+  }
 
   ensureVaultId();
   updateCloudBtn();
@@ -4528,18 +4650,142 @@ function mergeRemoteIntoLocal(remoteRaw, local) {
   };
 }
 
+const MAX_CLOUD_FILE_BYTES = 10 * 1024 * 1024;
+const FILE_CHUNK_CHARS = 240000;
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const idx = res.indexOf(',');
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Read failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || 'application/octet-stream' });
+}
+
+async function upsertFileData(vaultId, docId, blob, thumb = '') {
+  if (!isValidVaultId(vaultId) || !blob || blob.size > MAX_CLOUD_FILE_BYTES) return false;
+  const id = sanitizeId(docId);
+  const b64 = await blobToBase64(blob);
+  const chunks = {};
+  let count = 0;
+  for (let i = 0; i < b64.length; i += FILE_CHUNK_CHARS) {
+    if (count >= 64) return false;
+    chunks[String(count)] = b64.slice(i, i + FILE_CHUNK_CHARS);
+    count++;
+  }
+  if (count === 0) { chunks['0'] = ''; count = 1; }
+  const safeThumb = typeof thumb === 'string' && thumb.length <= 262144 ? thumb : '';
+  try {
+    await set(ref(rtdb, `vaults/${vaultId}/files/${id}`), {
+      mime: clampStr(blob.type || 'application/octet-stream', 150),
+      thumb: safeThumb,
+      chunkCount: count,
+      chunks,
+      updatedAt: serverTimestamp(),
+    });
+    lastError = null;
+    return true;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function hasFileData(vaultId, docId) {
+  if (!isValidVaultId(vaultId)) return false;
+  const id = sanitizeId(docId);
+  try {
+    const snap = await get(ref(rtdb, `vaults/${vaultId}/files/${id}/chunkCount`));
+    return snap.exists() && Number(snap.val()) > 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function fetchFileThumb(vaultId, docId) {
+  if (!isValidVaultId(vaultId)) return null;
+  const id = sanitizeId(docId);
+  try {
+    const snap = await get(ref(rtdb, `vaults/${vaultId}/files/${id}/thumb`));
+    return snap.exists() && typeof snap.val() === 'string' && snap.val() ? snap.val() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchFileData(vaultId, docId) {
+  if (!isValidVaultId(vaultId)) return null;
+  const id = sanitizeId(docId);
+  try {
+    const snap = await get(ref(rtdb, `vaults/${vaultId}/files/${id}`));
+    lastError = null;
+    if (!snap.exists()) return null;
+    const val = snap.val();
+    if (!val || !val.chunks) return null;
+    const count = Number(val.chunkCount) || Object.keys(val.chunks).length;
+    let b64 = '';
+    for (let i = 0; i < count; i++) {
+      b64 += String(val.chunks[String(i)] || '');
+    }
+    const blob = base64ToBlob(b64, val.mime);
+    return { blob, thumb: val.thumb || null };
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function removeFileData(vaultId, docId) {
+  if (!isValidVaultId(vaultId)) return;
+  const id = sanitizeId(docId);
+  try {
+    await remove(ref(rtdb, `vaults/${vaultId}/files/${id}`));
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+  }
+}
+
+async function readMetadataTree(vaultId) {
+  const [mSnap, fSnap, cSnap, dSnap, sSnap] = await Promise.all([
+    get(ref(rtdb, `vaults/${vaultId}/meta`)),
+    get(ref(rtdb, `vaults/${vaultId}/folders`)),
+    get(ref(rtdb, `vaults/${vaultId}/categories`)),
+    get(ref(rtdb, `vaults/${vaultId}/documents`)),
+    get(ref(rtdb, `vaults/${vaultId}/shares`)),
+  ]);
+  return {
+    meta: mSnap.exists() ? mSnap.val() : null,
+    folders: fSnap.exists() ? fSnap.val() : null,
+    categories: cSnap.exists() ? cSnap.val() : null,
+    documents: dSnap.exists() ? dSnap.val() : null,
+    shares: sSnap.exists() ? sSnap.val() : null,
+  };
+}
+
 async function syncVault(vaultId, local) {
   if (!isValidVaultId(vaultId)) throw new Error('Invalid Vault Sync ID');
-  let snap;
+  let remoteRaw;
   try {
-    snap = await get(ref(rtdb, `vaults/${vaultId}`));
+    remoteRaw = await readMetadataTree(vaultId);
     lastError = null;
   } catch (err) {
     lastError = formatError(err);
     throw new Error(lastError);
   }
 
-  const merged = mergeRemoteIntoLocal(snap.exists() ? snap.val() : null, local);
+  const merged = mergeRemoteIntoLocal(remoteRaw, local);
 
   if (!merged.meta) await saveMeta(vaultId, local.settings);
   for (const f of merged.missingFolders) await upsertFolder(vaultId, f);
@@ -4564,13 +4810,15 @@ function subscribeVault(vaultId, getSnapshot, onMerged) {
   }
   if (!isValidVaultId(vaultId)) return;
 
-  activeUnsub = onValue(
-    ref(rtdb, `vaults/${vaultId}`),
-    (snap) => {
-      lastError = null;
-      if (!snap.exists()) return;
+  const liveTree = { meta: null, folders: null, categories: null, documents: null, shares: null };
+  let flushTimer = null;
+  const seenKeys = new Set();
+
+  const scheduleFlush = () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = setTimeout(() => {
       const local = getSnapshot();
-      const merged = mergeRemoteIntoLocal(snap.val(), {
+      const merged = mergeRemoteIntoLocal(liveTree, {
         ...local,
         folders: [],
         categories: local.categories.filter((c) => !c.custom),
@@ -4590,14 +4838,31 @@ function subscribeVault(vaultId, getSnapshot, onMerged) {
           : s;
       });
       onMerged({ ...merged, syncedAt: Date.now() });
-    },
-    (err) => {
-      lastError = formatError(err);
-      window.dispatchEvent(
-        new CustomEvent('vimal:rtdb-status', { detail: { connected, error: lastError } })
-      );
-    }
-  );
+    }, 60);
+  };
+
+  const watchNode = (key) =>
+    onValue(
+      ref(rtdb, `vaults/${vaultId}/${key}`),
+      (snap) => {
+        lastError = null;
+        liveTree[key] = snap.exists() ? snap.val() : null;
+        seenKeys.add(key);
+        if (seenKeys.size >= 5) scheduleFlush();
+      },
+      (err) => {
+        lastError = formatError(err);
+        window.dispatchEvent(
+          new CustomEvent('vimal:rtdb-status', { detail: { connected, error: lastError } })
+        );
+      }
+    );
+
+  const unsubs = ['meta', 'folders', 'categories', 'documents', 'shares'].map(watchNode);
+  activeUnsub = () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    unsubs.forEach((u) => { try { u(); } catch (_) {} });
+  };
 }
 
 window.VimalRTDB = {
@@ -4615,6 +4880,11 @@ window.VimalRTDB = {
   removeDoc,
   upsertShare,
   removeShare,
+  upsertFileData,
+  hasFileData,
+  fetchFileThumb,
+  fetchFileData,
+  removeFileData,
   syncVault,
   subscribeVault,
 };
