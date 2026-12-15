@@ -1789,7 +1789,7 @@ const DEFAULT_LIMIT_GB = 10;
 const state = {
   docs: [], folders: [], categories: [], shares: [], activity: [],
   tombstones: { folders: {}, categories: {}, documents: {}, shares: {} },
-  settings: { theme: 'light', timeout: 15, limitGB: DEFAULT_LIMIT_GB, autoBackup: false, passHash: null, passSalt: null, skipAuth: false, vaultId: DEFAULT_VAULT_ID, vaultManual: false, migratedLegacyVault: '', metaUpdatedAt: 0 },
+  settings: { theme: 'light', timeout: 15, limitGB: DEFAULT_LIMIT_GB, autoBackup: false, passHash: null, passSalt: null, passUpdatedAt: 0, skipAuth: false, vaultId: DEFAULT_VAULT_ID, vaultManual: false, migratedLegacyVault: '', metaUpdatedAt: 0 },
   view: 'dashboard',
   folderRoute: 'root',
   categoryRoute: 'root',
@@ -1855,6 +1855,7 @@ const SYNC = {
   needsSync: false,
   queuedPull: false,
   metaDirty: false,
+  passDirty: false,
   uploadingCount: 0,
   lastFetchAt: 0,
   ws: null,
@@ -1864,6 +1865,7 @@ const SYNC = {
   sse: null,
   rtdbSse: null,
   rtdbFolderSse: null,
+  rtdbSecSse: null,
   pollTimer: null,
   lastMetaSig: '',
   hydratingThumbs: false,
@@ -2058,9 +2060,14 @@ function initBroadcastSync() {
           state.categories = Array.isArray(cats) && cats.length ? cats : DEFAULT_CATEGORIES.slice();
           state.shares = await kvGet('shares', []);
           state.tombstones = await kvGet('tombstones', { folders: {}, categories: {}, documents: {}, shares: {} });
+          const prevPassHash = state.settings.passHash || null;
+          const prevPassSalt = state.settings.passSalt || null;
+          const hadPass = !!prevPassHash;
           const saved = await kvGet('settings', null);
           if (saved) Object.assign(state.settings, saved);
           applyTheme();
+          const passChanged = (state.settings.passHash || null) !== prevPassHash || (state.settings.passSalt || null) !== prevPassSalt;
+          if (passChanged) handleRemotePasscodeChange(hadPass);
           if (state.authed) {
             if (openPvId) {
               const nextDoc = state.docs.find(d => d.id === openPvId);
@@ -2093,6 +2100,16 @@ const nonNegInt = (val, fallback = 0, max = Number.MAX_SAFE_INTEGER) => {
   return Math.min(n, max);
 };
 
+const VALID_PASS_HASH_RE = /^(?:[a-f0-9]{64}|fb[a-f0-9]{1,32})$/i;
+const VALID_PASS_SALT_RE = /^[a-f0-9]{32,64}$/i;
+
+function normalizePassPair(hash, salt) {
+  if (typeof hash === 'string' && typeof salt === 'string' && VALID_PASS_HASH_RE.test(hash) && VALID_PASS_SALT_RE.test(salt)) {
+    return { hash: hash.toLowerCase(), salt: salt.toLowerCase() };
+  }
+  return { hash: null, salt: null };
+}
+
 function serializeRtdbMeta(settings) {
   const gb = nonNegInt(settings.limitGB, DEFAULT_LIMIT_GB, 1000);
   return {
@@ -2101,6 +2118,57 @@ function serializeRtdbMeta(settings) {
     limitGB: gb > 0 ? gb : DEFAULT_LIMIT_GB,
     updatedAt: nonNegInt(settings.metaUpdatedAt || Date.now(), Date.now())
   };
+}
+
+function serializeServerMeta(settings) {
+  const pair = normalizePassPair(settings.passHash, settings.passSalt);
+  return {
+    ...serializeRtdbMeta(settings),
+    passHash: pair.hash,
+    passSalt: pair.salt,
+    skipAuth: pair.hash ? false : !!settings.skipAuth,
+    passUpdatedAt: nonNegInt(settings.passUpdatedAt || 0, 0)
+  };
+}
+
+function serializeRtdbSecurity(settings) {
+  const pair = normalizePassPair(settings.passHash, settings.passSalt);
+  const raw = JSON.stringify({
+    v: 1,
+    passHash: pair.hash,
+    passSalt: pair.salt,
+    skipAuth: pair.hash ? false : !!settings.skipAuth,
+    passUpdatedAt: nonNegInt(settings.passUpdatedAt || 0, 0)
+  });
+  const bytes = new TextEncoder().encode(raw);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return {
+    mime: 'application/json',
+    thumb: '',
+    chunkCount: 1,
+    chunks: { '0': btoa(bin) },
+    updatedAt: nonNegInt(settings.passUpdatedAt || syncedNow(), syncedNow())
+  };
+}
+
+function decodeRtdbSecurityNode(node) {
+  if (!node || typeof node !== 'object' || !node.chunks || !node.chunks['0']) return null;
+  try {
+    const bin = atob(String(node.chunks['0']));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const pair = normalizePassPair(parsed.passHash, parsed.passSalt);
+    const ts = Math.max(Number(node.updatedAt) || 0, Number(parsed.passUpdatedAt) || 0);
+    return {
+      passHash: pair.hash,
+      passSalt: pair.salt,
+      skipAuth: pair.hash ? false : !!parsed.skipAuth,
+      passUpdatedAt: ts
+    };
+  } catch (_) { return null; }
 }
 
 function serializeRtdbFolder(f) {
@@ -2185,7 +2253,7 @@ async function getDirtyMap() {
     : { folders: {}, categories: {}, documents: {}, shares: {} };
 }
 async function hasDirtyEntries() {
-  if (SYNC.needsSync || SYNC.metaDirty) return true;
+  if (SYNC.needsSync || SYNC.metaDirty || SYNC.passDirty) return true;
   const m = await getDirtyMap();
   return !!(
     Object.keys(m.folders).length ||
@@ -2219,8 +2287,11 @@ async function markSynced(bucket, id, ts) {
 async function fetchRtdbMetadataNodes(vid) {
   const base = `${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}`;
   const nodes = ['meta', 'folders', 'categories', 'documents', 'shares'];
-  const responses = await Promise.all(nodes.map(n => fetchNoCache(`${base}/${n}.json`)));
-  for (const r of responses) {
+  const [nodeResponses, secRes] = await Promise.all([
+    Promise.all(nodes.map(n => fetchNoCache(`${base}/${n}.json`))),
+    fetchNoCache(`${base}/files/__vault_security__.json`).catch(() => null)
+  ]);
+  for (const r of nodeResponses) {
     if (!r.ok) {
       const err = new Error(r.status === 401 || r.status === 403
         ? 'Firebase RTDB permission denied — check Vault Sync Key'
@@ -2229,13 +2300,18 @@ async function fetchRtdbMetadataNodes(vid) {
       throw err;
     }
   }
-  const [meta, folders, categories, documents, shares] = await Promise.all(responses.map(r => r.json()));
+  const [meta, folders, categories, documents, shares] = await Promise.all(nodeResponses.map(r => r.json()));
+  let security = null;
+  if (secRes && secRes.ok) {
+    security = await secRes.json().catch(() => null);
+  }
   const raw = {
     meta: meta || null,
     folders: folders || {},
     categories: categories || {},
     documents: documents || {},
-    shares: shares || {}
+    shares: shares || {},
+    security: security || null
   };
   return { raw, sig: JSON.stringify(raw) };
 }
@@ -2354,7 +2430,7 @@ async function syncServerMirror(vid) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         clientId: CLIENT_ID,
-        meta: serializeRtdbMeta(state.settings),
+        meta: serializeServerMeta(state.settings),
         folders: state.folders,
         categories: state.categories.filter(c => c.custom),
         documents: state.docs.map(buildServerDocPayload),
@@ -2671,15 +2747,31 @@ async function applyRemoteServerSnapshot(vid, srvState, rtdbKnown = null) {
   }
   const nextShares = Array.from(nextShareMap.values());
 
-  // Merge meta settings
+  // Merge meta settings & passcode security
   const rMeta = srvState.meta;
-  if (rMeta && typeof rMeta === 'object' && (Number(rMeta.updatedAt) || 0) > (state.settings.metaUpdatedAt || 0)) {
-    state.settings.theme = rMeta.theme === 'dark' ? 'dark' : 'light';
-    state.settings.timeout = typeof rMeta.timeout === 'number' ? rMeta.timeout : state.settings.timeout;
-    state.settings.limitGB = (typeof rMeta.limitGB === 'number' && rMeta.limitGB > 0) ? Math.min(1000, Math.round(rMeta.limitGB)) : DEFAULT_LIMIT_GB;
-    state.settings.metaUpdatedAt = Number(rMeta.updatedAt);
-    applyTheme();
-    changed = true;
+  let passRemoteChanged = null;
+  if (rMeta && typeof rMeta === 'object') {
+    if ((Number(rMeta.updatedAt) || 0) > (state.settings.metaUpdatedAt || 0)) {
+      state.settings.theme = rMeta.theme === 'dark' ? 'dark' : 'light';
+      state.settings.timeout = typeof rMeta.timeout === 'number' ? rMeta.timeout : state.settings.timeout;
+      state.settings.limitGB = (typeof rMeta.limitGB === 'number' && rMeta.limitGB > 0) ? Math.min(1000, Math.round(rMeta.limitGB)) : DEFAULT_LIMIT_GB;
+      state.settings.metaUpdatedAt = Number(rMeta.updatedAt);
+      applyTheme();
+      changed = true;
+    }
+    const rPassTs = Number(rMeta.passUpdatedAt) || 0;
+    if (rPassTs > (state.settings.passUpdatedAt || 0) && !SYNC.passDirty) {
+      const hadPass = !!state.settings.passHash;
+      const pair = normalizePassPair(rMeta.passHash, rMeta.passSalt);
+      const secChanged = (state.settings.passHash || null) !== pair.hash || (state.settings.passSalt || null) !== pair.salt;
+      state.settings.passHash = pair.hash;
+      state.settings.passSalt = pair.salt;
+      state.settings.passUpdatedAt = rPassTs;
+      if (pair.hash) state.settings.skipAuth = false;
+      else if (typeof rMeta.skipAuth === 'boolean') state.settings.skipAuth = rMeta.skipAuth;
+      if (secChanged) passRemoteChanged = hadPass;
+      changed = true;
+    }
   }
 
   if (changed) {
@@ -2702,6 +2794,7 @@ async function applyRemoteServerSnapshot(vid, srvState, rtdbKnown = null) {
       }
     }
     for (const d of state.docs) await dbPut('docs', d);
+    if (passRemoteChanged !== null) handleRemotePasscodeChange(passRemoteChanged);
   }
 
   state.cloudSyncAt = Date.now();
@@ -3046,6 +3139,28 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
     pushMeta = true;
   }
 
+  // Apply security / vault passcode
+  const rSec = decodeRtdbSecurityNode(remote.security);
+  const localSecTs = Number(state.settings.passUpdatedAt) || 0;
+  let pushSec = false;
+  let passRemoteChanged = null;
+  if (rSec && rSec.passUpdatedAt > localSecTs && !SYNC.passDirty) {
+    const hadPass = !!state.settings.passHash;
+    const pair = normalizePassPair(rSec.passHash, rSec.passSalt);
+    const secChanged = (state.settings.passHash || null) !== pair.hash || (state.settings.passSalt || null) !== pair.salt;
+    state.settings.passHash = pair.hash;
+    state.settings.passSalt = pair.salt;
+    state.settings.passUpdatedAt = rSec.passUpdatedAt;
+    if (pair.hash) state.settings.skipAuth = false;
+    else if (typeof rSec.skipAuth === 'boolean') state.settings.skipAuth = rSec.skipAuth;
+    if (secChanged) {
+      localChanged = true;
+      passRemoteChanged = hadPass;
+    }
+  } else if (SYNC.passDirty || (!rSec && (state.settings.passHash || localSecTs > 0)) || (rSec && localSecTs > rSec.passUpdatedAt)) {
+    pushSec = true;
+  }
+
   // Commit merged state locally
   state.folders = nextFolders;
   state.categories = nextCategories;
@@ -3086,9 +3201,23 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
 
   if (pushMeta || SYNC.metaDirty) {
     await putRtdbJson(`${base}/meta.json`, serializeRtdbMeta(state.settings))
-      .then(data => {
-        if (data && typeof data.updatedAt === 'number') state.settings.metaUpdatedAt = data.updatedAt;
+      .then(async data => {
+        if (data && typeof data.updatedAt === 'number') {
+          state.settings.metaUpdatedAt = data.updatedAt;
+          await kvSet('settings', state.settings);
+        }
         SYNC.metaDirty = false;
+      })
+      .catch(() => { pushHadFailure = true; });
+  }
+  if (pushSec || SYNC.passDirty) {
+    await putRtdbJson(`${base}/files/__vault_security__.json`, serializeRtdbSecurity(state.settings))
+      .then(async data => {
+        if (data && typeof data.updatedAt === 'number') {
+          state.settings.passUpdatedAt = data.updatedAt;
+          await kvSet('settings', state.settings);
+        }
+        SYNC.passDirty = false;
       })
       .catch(() => { pushHadFailure = true; });
   }
@@ -3165,7 +3294,7 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
   );
 
   // Refresh metadata signature if we pushed anything
-  if (pushMeta || pushFolders.length || pushCats.length || pushDocs.length || pushShares.length || delFolderIds.length || delCatIds.length || delDocIds.length || delShareIds.length) {
+  if (pushMeta || pushSec || pushFolders.length || pushCats.length || pushDocs.length || pushShares.length || delFolderIds.length || delCatIds.length || delDocIds.length || delShareIds.length) {
     const freshSnap = await fetchRtdbMetadataNodes(vid).catch(() => null);
     if (freshSnap) SYNC.lastMetaSig = freshSnap.sig;
   }
@@ -3178,6 +3307,7 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
 
   if (localChanged) {
     notifyLocalTabs('rtdb-merge');
+    if (passRemoteChanged !== null) handleRemotePasscodeChange(passRemoteChanged);
     if (state.authed) {
       const activeEl = document.activeElement;
       const typingInPvSide = activeEl && activeEl.closest && activeEl.closest('#pvSide') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
@@ -3405,7 +3535,7 @@ function connectWs() {
 }
 
 function closeSse() {
-  for (const k of ['sse', 'rtdbSse', 'rtdbFolderSse']) {
+  for (const k of ['sse', 'rtdbSse', 'rtdbFolderSse', 'rtdbSecSse']) {
     if (SYNC[k]) {
       try { SYNC[k].close(); } catch (_) {}
       SYNC[k] = null;
@@ -3427,10 +3557,11 @@ function connectSse() {
     pullLatestIfStale(false);
   }, 90);
 
-  // Keep at most 2 permanent RTDB EventSources so 4+ browser HTTP/1.1 connection slots stay free for metadata & blob transfers
+  // Keep permanent RTDB EventSources for docs, folders, and security/passcode changes
   const streams = [
     ['rtdbSse', 'documents.json'],
-    ['rtdbFolderSse', 'folders.json']
+    ['rtdbFolderSse', 'folders.json'],
+    ['rtdbSecSse', 'files/__vault_security__.json']
   ];
   for (const [key, node] of streams) {
     try {
@@ -3896,20 +4027,42 @@ async function removeShareRemote(shareId) {
   }
 }
 
-async function pushMetaRemote() {
+async function pushMetaRemote(pushSecurity = false) {
   const vid = ensureVaultId();
   const payload = serializeRtdbMeta(state.settings);
-  const [rtdbRes, srvRes] = await Promise.allSettled([
-    putRtdbJson(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/meta.json`, payload),
-    serverJsonWrite(`/api/vaults/${encodeURIComponent(vid)}/meta`, 'PUT', { ...payload, clientId: CLIENT_ID })
-  ]);
-  const rtdbOk = rtdbRes.status === 'fulfilled';
-  const srvOk = srvRes.status === 'fulfilled' && !!srvRes.value;
-  if (!rtdbOk && !srvOk) throw rtdbRes.reason || new Error('Sync write failed');
-  if (rtdbOk && rtdbRes.value && typeof rtdbRes.value.updatedAt === 'number') {
-    state.settings.metaUpdatedAt = rtdbRes.value.updatedAt;
-    await kvSet('settings', state.settings);
+  const ops = [
+    putRtdbJson(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/meta.json`, payload)
+  ];
+  if (pushSecurity) {
+    ops.push(
+      putRtdbJson(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/files/__vault_security__.json`, serializeRtdbSecurity(state.settings))
+    );
   }
+  const rtdbResults = await Promise.allSettled(ops);
+  const metaRtdbRes = rtdbResults[0];
+  const secRtdbRes = pushSecurity ? rtdbResults[1] : null;
+  let updatedSettings = false;
+  if (metaRtdbRes.status === 'fulfilled' && metaRtdbRes.value && typeof metaRtdbRes.value.updatedAt === 'number') {
+    state.settings.metaUpdatedAt = metaRtdbRes.value.updatedAt;
+    updatedSettings = true;
+  }
+  if (secRtdbRes && secRtdbRes.status === 'fulfilled' && secRtdbRes.value && typeof secRtdbRes.value.updatedAt === 'number') {
+    state.settings.passUpdatedAt = secRtdbRes.value.updatedAt;
+    SYNC.passDirty = false;
+    updatedSettings = true;
+  }
+  if (updatedSettings) await kvSet('settings', state.settings);
+
+  const srvPayload = serializeServerMeta(state.settings);
+  const srvRes = await serverJsonWrite(`/api/vaults/${encodeURIComponent(vid)}/meta`, 'PUT', { ...srvPayload, clientId: CLIENT_ID })
+    .then(v => ({ status: 'fulfilled', value: v }), r => ({ status: 'rejected', reason: r }));
+
+  const rtdbOk = metaRtdbRes.status === 'fulfilled' && (!pushSecurity || (secRtdbRes && secRtdbRes.status === 'fulfilled'));
+  const srvOk = srvRes.status === 'fulfilled' && !!srvRes.value;
+  if (!rtdbOk && !srvOk) {
+    throw (secRtdbRes && secRtdbRes.status === 'rejected' && secRtdbRes.reason) || (metaRtdbRes.status === 'rejected' && metaRtdbRes.reason) || new Error('Sync write failed');
+  }
+  if (metaRtdbRes.status === 'fulfilled') SYNC.metaDirty = false;
   SYNC.connected = true;
   SYNC.error = null;
   updateCloudBtn();
@@ -3925,13 +4078,18 @@ const saveDoc = async (doc, syncCloud = true) => {
 const saveFolders = async () => { await kvSet('folders', state.folders); notifyLocalTabs('folders'); };
 const saveCategories = async () => { await kvSet('categories', state.categories); notifyLocalTabs('categories'); };
 const saveShares = async () => { await kvSet('shares', state.shares); notifyLocalTabs('shares'); };
-const saveSettings = async (syncCloud = true) => {
+const saveSettings = async (syncCloud = true, passChanged = false) => {
   state.settings.metaUpdatedAt = nextTs(state.settings.metaUpdatedAt);
+  if (passChanged) {
+    state.settings.passUpdatedAt = nextTs(state.settings.passUpdatedAt);
+    SYNC.passDirty = true;
+  }
   if (syncCloud) SYNC.metaDirty = true;
   await kvSet('settings', state.settings);
   notifyLocalTabs('settings');
-  if (syncCloud) syncQueue(() => pushMetaRemote().then(() => { SYNC.metaDirty = false; }));
+  if (syncCloud) syncQueue(() => pushMetaRemote(passChanged || SYNC.passDirty));
 };
+const savePassSettings = () => saveSettings(true, true);
 
 function logActivity(type, text) {
   state.activity.unshift({ id: uid(), ts: Date.now(), type, text });
@@ -5888,6 +6046,31 @@ function showLockScreen(isSetup) {
   $('#lockErr').textContent = '';
   setTimeout(() => $('#lockPass').focus(), 100);
 }
+function handleRemotePasscodeChange(hadPass) {
+  if (state.authed) {
+    resetIdle();
+    updateCloudBtn();
+    if (state.settings.passHash) {
+      toast(hadPass ? 'Vault passcode updated on another device' : 'Vault passcode enabled on another device', 'info');
+    } else {
+      toast('Vault passcode removed on another device', 'info');
+    }
+    render();
+  } else {
+    const lockEl = $('#lock');
+    if (lockEl && !lockEl.classList.contains('hidden')) {
+      if (state.settings.passHash) {
+        showLockScreen(false);
+        $('#lockPass').value = '';
+        $('#lockErr').textContent = hadPass ? 'Passcode updated on another device. Enter new passcode.' : 'Passcode set on another device.';
+      } else if (state.settings.skipAuth) {
+        enterApp();
+      } else {
+        showLockScreen(true);
+      }
+    }
+  }
+}
 async function submitLock() {
   const isSetup = $('#lock')._setup;
   const pass = $('#lockPass').value;
@@ -5901,7 +6084,7 @@ async function submitLock() {
     if (pass !== pass2) { err.textContent = 'Passcodes do not match.'; return; }
     const { hash, salt } = await hashPass(pass);
     state.settings.passHash = hash; state.settings.passSalt = salt; state.settings.skipAuth = false;
-    await saveSettings();
+    await savePassSettings();
     logActivity('security', 'Passcode created');
     enterApp();
   } else {
@@ -5932,10 +6115,10 @@ async function changePass() {
   if (p1 !== p2) return toast('Passcodes do not match', 'err');
   const { hash, salt } = await hashPass(p1);
   state.settings.passHash = hash; state.settings.passSalt = salt; state.settings.skipAuth = false;
-  await saveSettings();
+  await savePassSettings();
   logActivity('security', 'Passcode updated');
   render();
-  toast('Passcode updated', 'ok');
+  toast('Passcode updated across devices', 'ok');
 }
 
 /* ============================================================
@@ -6431,7 +6614,7 @@ async function handleResumeSync() {
   if (SYNC.hasServer && (!SYNC.ws || SYNC.ws.readyState > 1)) {
     connectWs();
   }
-  if (!SYNC.rtdbSse || SYNC.rtdbSse.readyState === 2 || !SYNC.rtdbFolderSse || SYNC.rtdbFolderSse.readyState === 2 || (SYNC.hasServer && (!SYNC.sse || SYNC.sse.readyState === 2))) {
+  if (!SYNC.rtdbSse || SYNC.rtdbSse.readyState === 2 || !SYNC.rtdbFolderSse || SYNC.rtdbFolderSse.readyState === 2 || !SYNC.rtdbSecSse || SYNC.rtdbSecSse.readyState === 2 || (SYNC.hasServer && (!SYNC.sse || SYNC.sse.readyState === 2))) {
     connectSse();
   }
   pullLatestIfStale(true);
@@ -6475,10 +6658,22 @@ window.addEventListener('online', handleResumeSync);
   const saved = await kvGet('settings', null);
   if (saved) {
     state.settings = Object.assign(state.settings, saved);
+    let settingsMigrated = false;
     if (!state.settings.limitGB || state.settings.limitGB <= 0) {
       state.settings.limitGB = DEFAULT_LIMIT_GB;
-      await kvSet('settings', state.settings);
+      settingsMigrated = true;
     }
+    const pair = normalizePassPair(state.settings.passHash, state.settings.passSalt);
+    if (pair.hash !== state.settings.passHash || pair.salt !== state.settings.passSalt) {
+      state.settings.passHash = pair.hash;
+      state.settings.passSalt = pair.salt;
+      settingsMigrated = true;
+    }
+    if (pair.hash && !state.settings.passUpdatedAt) {
+      state.settings.passUpdatedAt = 1;
+      settingsMigrated = true;
+    }
+    if (settingsMigrated) await kvSet('settings', state.settings);
   } else state.settings.theme = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 
   const urlVault = new URLSearchParams(location.search).get('vault') || new URLSearchParams(location.hash.replace(/^#/, '')).get('vault');
