@@ -1787,7 +1787,7 @@ const SEG_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#6366f1', '#e11d48', '#647
 const state = {
   docs: [], folders: [], categories: [], shares: [], activity: [],
   tombstones: { folders: {}, categories: {}, documents: {}, shares: {} },
-  settings: { theme: 'light', timeout: 15, limitGB: 0, autoBackup: false, passHash: null, passSalt: null, skipAuth: false, vaultId: DEFAULT_VAULT_ID, metaUpdatedAt: 0 },
+  settings: { theme: 'light', timeout: 15, limitGB: 0, autoBackup: false, passHash: null, passSalt: null, skipAuth: false, vaultId: DEFAULT_VAULT_ID, vaultManual: false, migratedLegacyVault: '', metaUpdatedAt: 0 },
   view: 'dashboard',
   folderRoute: 'root',
   categoryRoute: 'root',
@@ -1846,13 +1846,28 @@ const SYNC = {
   connected: false,
   error: null,
   syncing: false,
+  needsSync: false,
+  queuedPull: false,
+  metaDirty: false,
+  uploadingCount: 0,
+  lastFetchAt: 0,
   sse: null,
   rtdbSse: null,
+  rtdbFolderSse: null,
   pollTimer: null,
   lastMetaSig: '',
   hydratingThumbs: false,
   pushingBlobs: false,
   started: false
+};
+
+let _dirtyVersion = 0;
+let _syncChain = Promise.resolve();
+let _kvLock = Promise.resolve();
+const withKvLock = fn => {
+  const next = _kvLock.then(fn, fn);
+  _kvLock = next.then(() => undefined, () => undefined);
+  return next;
 };
 
 const nextTs = prev => Math.max(Date.now(), (Number(prev) || 0) + 1);
@@ -1862,7 +1877,10 @@ function isValidVaultId(id) {
 }
 
 function ensureVaultId() {
-  if (isValidVaultId(state.settings.vaultId)) return state.settings.vaultId.trim();
+  if (isValidVaultId(state.settings.vaultId)) {
+    const cur = state.settings.vaultId.trim();
+    if (cur === DEFAULT_VAULT_ID || state.settings.vaultManual) return cur;
+  }
   state.settings.vaultId = DEFAULT_VAULT_ID;
   kvSet('settings', state.settings);
   return state.settings.vaultId;
@@ -2040,7 +2058,7 @@ function serializeRtdbShare(s) {
 async function getSyncedMap() {
   const m = await kvGet('syncedIds', null);
   return (m && typeof m === 'object')
-    ? { folders: m.folders || {}, categories: m.categories || {}, documents: m.documents || {}, shares: m.shares || {} }
+    ? { folders: { ...(m.folders || {}) }, categories: { ...(m.categories || {}) }, documents: { ...(m.documents || {}) }, shares: { ...(m.shares || {}) } }
     : { folders: {}, categories: {}, documents: {}, shares: {} };
 }
 async function setSyncedMap(m) { await kvSet('syncedIds', m); }
@@ -2048,20 +2066,38 @@ async function setSyncedMap(m) { await kvSet('syncedIds', m); }
 async function getDirtyMap() {
   const m = await kvGet('dirtyIds', null);
   return (m && typeof m === 'object')
-    ? { folders: m.folders || {}, categories: m.categories || {}, documents: m.documents || {}, shares: m.shares || {} }
+    ? { folders: { ...(m.folders || {}) }, categories: { ...(m.categories || {}) }, documents: { ...(m.documents || {}) }, shares: { ...(m.shares || {}) } }
     : { folders: {}, categories: {}, documents: {}, shares: {} };
 }
-async function markDirty(bucket, id, flag = true) {
+async function hasDirtyEntries() {
+  if (SYNC.needsSync || SYNC.metaDirty) return true;
   const m = await getDirtyMap();
-  if (flag) m[bucket][id] = Date.now();
-  else delete m[bucket][id];
-  await kvSet('dirtyIds', m);
+  return !!(
+    Object.keys(m.folders).length ||
+    Object.keys(m.categories).length ||
+    Object.keys(m.documents).length ||
+    Object.keys(m.shares).length
+  );
+}
+async function markDirty(bucket, id, flag = true) {
+  _dirtyVersion++;
+  if (flag) SYNC.needsSync = true;
+  return withKvLock(async () => {
+    const m = await getDirtyMap();
+    if (!m[bucket]) m[bucket] = {};
+    if (flag) m[bucket][id] = Date.now();
+    else delete m[bucket][id];
+    await kvSet('dirtyIds', m);
+  });
 }
 async function markSynced(bucket, id, ts) {
-  const m = await getSyncedMap();
-  if (ts) m[bucket][id] = ts;
-  else delete m[bucket][id];
-  await setSyncedMap(m);
+  return withKvLock(async () => {
+    const m = await getSyncedMap();
+    if (!m[bucket]) m[bucket] = {};
+    if (ts) m[bucket][id] = ts;
+    else delete m[bucket][id];
+    await setSyncedMap(m);
+  });
 }
 
 /* --- Lightweight 5-node RTDB snapshot fetch (never pulls files/ chunks!) --- */
@@ -2208,6 +2244,8 @@ async function syncServerMirror(vid) {
 async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
   const remote = snap.raw || {};
   SYNC.lastMetaSig = snap.sig;
+  SYNC.lastFetchAt = Date.now();
+  const entryDirtyVersion = _dirtyVersion;
 
   const synced = await getSyncedMap();
   const dirty = await getDirtyMap();
@@ -2331,16 +2369,31 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
       pushDocs.push(loc);
     } else {
       const rSize = Number(rd.size) || 0;
+      const rName = String(rd.name || 'Document');
+      const rExt = String(rd.ext || 'FILE');
       const rFolder = rd.folderId ? String(rd.folderId) : null;
       const rDeleted = Number(rd.deletedAt) ? Number(rd.deletedAt) : null;
-      const changedMeta = !loc || rUt > lUt || loc.size !== rSize || loc.name !== String(rd.name || 'Document') || loc.ext !== String(rd.ext || 'FILE');
+      const rTags = Array.isArray(rd.tags) ? rd.tags.map(String) : [];
+      const rDesc = String(rd.description || '');
+      const changedMeta = !loc || rUt > lUt || loc.size !== rSize || loc.name !== rName || loc.ext !== rExt;
+      const changedContentOrFields = !loc ||
+        loc.size !== rSize ||
+        loc.name !== rName ||
+        loc.ext !== rExt ||
+        loc.categoryId !== String(rd.categoryId || 'personal') ||
+        (loc.folderId || null) !== (rFolder && validFolderIds.has(rFolder) ? rFolder : null) ||
+        !!loc.favorite !== !!rd.favorite ||
+        (loc.deletedAt || null) !== rDeleted ||
+        loc.description !== rDesc ||
+        JSON.stringify(loc.tags || []) !== JSON.stringify(rTags);
+
       const rec = loc ? await getCachedBlobRecord(id) : null;
-      const sizeOrExtMismatch = rec && ((rSize > 0 && rec.size > 0 && rec.size !== rSize) || (loc && (loc.ext !== String(rd.ext || 'FILE') || loc.name !== String(rd.name || 'Document'))));
+      const sizeOrExtMismatch = rec && ((rSize > 0 && rec.size > 0 && rec.size !== rSize) || (loc && (loc.ext !== rExt || loc.name !== rName)));
       let keepBlob = !!(loc && !loc.cloudOnly && rec && !sizeOrExtMismatch);
       let keepThumb = loc && !sizeOrExtMismatch ? loc.thumb : null;
-      if (changedMeta && rec && !sizeOrExtMismatch) {
-        // Verify whether file bytes on RTDB were replaced (even if filename & size match!)
-        checkFileDocIds.push({ id, rec, docRef: null });
+      if (changedMeta && (rec || keepThumb) && !sizeOrExtMismatch) {
+        // Verify whether file bytes/thumbnail on RTDB were replaced (even if filename & size match!)
+        checkFileDocIds.push({ id, rec, prevFileUt: (rec && rec.fileUpdatedAt) || (loc && loc.fileUpdatedAt) || 0, docRef: null });
       } else if (sizeOrExtMismatch) {
         await dbDel('blobs', id);
         keepBlob = false;
@@ -2348,15 +2401,15 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
       }
       const nextDoc = {
         id,
-        name: String(rd.name || 'Document'),
-        ext: String(rd.ext || 'FILE'),
+        name: rName,
+        ext: rExt,
         type: String(rd.type || 'application/octet-stream'),
         size: rSize,
         categoryId: String(rd.categoryId || 'personal'),
         folderId: rFolder && validFolderIds.has(rFolder) ? rFolder : null,
         favorite: !!rd.favorite,
-        tags: Array.isArray(rd.tags) ? rd.tags.map(String) : [],
-        description: String(rd.description || ''),
+        tags: rTags,
+        description: rDesc,
         createdAt: Number(rd.createdAt) || Date.now(),
         openedAt: Number(rd.openedAt) || 0,
         deletedAt: rDeleted,
@@ -2374,7 +2427,10 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
       nextDocMap.set(id, nextDoc);
       synced.documents[id] = rUt || Date.now();
       delete dirty.documents[id];
-      if (openPvId === id && changedMeta) activePreviewChanged = true;
+      if (openPvId === id && (changedContentOrFields || sizeOrExtMismatch)) {
+        if (rDeleted) activePreviewDeleted = true;
+        else activePreviewChanged = true;
+      }
     }
   }
   for (const loc of state.docs) {
@@ -2395,9 +2451,9 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
 
   // Check remote file timestamps for docs whose metadata updated on another device
   if (checkFileDocIds.length) {
-    await Promise.all(checkFileDocIds.map(async ({ id, rec, docRef }) => {
+    await Promise.all(checkFileDocIds.map(async ({ id, prevFileUt, docRef }) => {
       const remoteFileUt = await fetchRtdbFileUpdatedAt(vid, id);
-      if (remoteFileUt > (rec.fileUpdatedAt || 0)) {
+      if (remoteFileUt > prevFileUt) {
         await dbDel('blobs', id);
         if (docRef) {
           docRef.cloudOnly = true;
@@ -2496,24 +2552,33 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
   }
   for (const d of state.docs) await dbPut('docs', d);
 
-  // Push any local-only or locally-newer changes up to RTDB
-  for (const fid of delFolderIds) await deleteRtdbJson(`${base}/folders/${encodeURIComponent(rtdbCleanId(fid))}.json`).catch(() => {});
-  for (const cid of delCatIds) await deleteRtdbJson(`${base}/categories/${encodeURIComponent(rtdbCleanId(cid))}.json`).catch(() => {});
-  for (const did of delDocIds) {
-    await deleteRtdbJson(`${base}/documents/${encodeURIComponent(rtdbCleanId(did))}.json`).catch(() => {});
-    await deleteRtdbJson(`${base}/files/${encodeURIComponent(rtdbCleanId(did))}.json`).catch(() => {});
+  // Push any local-only or locally-newer changes up to RTDB (track failures so offline changes retry automatically!)
+  let pushHadFailure = false;
+  for (const fid of delFolderIds) {
+    await deleteRtdbJson(`${base}/folders/${encodeURIComponent(rtdbCleanId(fid))}.json`).catch(() => { pushHadFailure = true; });
   }
-  for (const sid of delShareIds) await deleteRtdbJson(`${base}/shares/${encodeURIComponent(rtdbCleanId(sid))}.json`).catch(() => {});
+  for (const cid of delCatIds) {
+    await deleteRtdbJson(`${base}/categories/${encodeURIComponent(rtdbCleanId(cid))}.json`).catch(() => { pushHadFailure = true; });
+  }
+  for (const did of delDocIds) {
+    await deleteRtdbJson(`${base}/documents/${encodeURIComponent(rtdbCleanId(did))}.json`).catch(() => { pushHadFailure = true; });
+    await deleteRtdbJson(`${base}/files/${encodeURIComponent(rtdbCleanId(did))}.json`).catch(() => { pushHadFailure = true; });
+  }
+  for (const sid of delShareIds) {
+    await deleteRtdbJson(`${base}/shares/${encodeURIComponent(rtdbCleanId(sid))}.json`).catch(() => { pushHadFailure = true; });
+  }
 
-  if (pushMeta) {
-    await putRtdbJson(`${base}/meta.json`, serializeRtdbMeta(state.settings)).catch(() => {});
+  if (pushMeta || SYNC.metaDirty) {
+    await putRtdbJson(`${base}/meta.json`, serializeRtdbMeta(state.settings))
+      .then(() => { SYNC.metaDirty = false; })
+      .catch(() => { pushHadFailure = true; });
   }
   for (const f of pushFolders) {
     const p = serializeRtdbFolder(f);
     await putRtdbJson(`${base}/folders/${encodeURIComponent(p.id)}.json`, p).then(() => {
       synced.folders[f.id] = p.updatedAt;
       delete dirty.folders[f.id];
-    }).catch(() => {});
+    }).catch(() => { pushHadFailure = true; });
   }
   for (const c of pushCats) {
     if (!c.custom) continue;
@@ -2521,22 +2586,26 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
     await putRtdbJson(`${base}/categories/${encodeURIComponent(p.id)}.json`, p).then(() => {
       synced.categories[c.id] = p.updatedAt;
       delete dirty.categories[c.id];
-    }).catch(() => {});
+    }).catch(() => { pushHadFailure = true; });
   }
   for (const d of pushDocs) {
     const rec = await getCachedBlobRecord(d.id);
     if (rec && rec.blob && rec.blob.size <= MAX_RTDB_FILE_SIZE) {
-      const fTs = await uploadRtdbFileData(vid, d.id, rec.blob, d.thumb || '', d.updatedAt || Date.now()).catch(() => 0);
+      const fTs = await uploadRtdbFileData(vid, d.id, rec.blob, d.thumb || '', d.updatedAt || Date.now()).catch(() => {
+        pushHadFailure = true;
+        return 0;
+      });
       if (fTs) {
         d.fileUpdatedAt = fTs;
         await putCachedBlob(d.id, rec.blob, d.fileVersion || 1, fTs);
+        await dbPut('docs', d);
       }
     }
     const p = serializeRtdbDoc(d, validFolderIds);
     await putRtdbJson(`${base}/documents/${encodeURIComponent(p.id)}.json`, p).then(() => {
       synced.documents[d.id] = p.updatedAt;
       delete dirty.documents[d.id];
-    }).catch(() => {});
+    }).catch(() => { pushHadFailure = true; });
   }
   for (const s of pushShares) {
     const p = serializeRtdbShare(s);
@@ -2544,11 +2613,27 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
     await putRtdbJson(`${base}/shares/${encodeURIComponent(p.id)}.json`, p).then(() => {
       synced.shares[s.id] = p.updatedAt;
       delete dirty.shares[s.id];
-    }).catch(() => {});
+    }).catch(() => { pushHadFailure = true; });
   }
 
-  await setSyncedMap(synced);
-  await kvSet('dirtyIds', dirty);
+  await withKvLock(async () => {
+    if (_dirtyVersion !== entryDirtyVersion) {
+      // A local edit occurred while we were syncing — preserve newer dirty markers!
+      const latestDirty = await getDirtyMap();
+      for (const b of ['folders', 'categories', 'documents', 'shares']) {
+        Object.assign(dirty[b], latestDirty[b] || {});
+      }
+    }
+    await setSyncedMap(synced);
+    await kvSet('dirtyIds', dirty);
+  });
+
+  SYNC.needsSync = pushHadFailure || (_dirtyVersion !== entryDirtyVersion) || !!(
+    Object.keys(dirty.folders).length ||
+    Object.keys(dirty.categories).length ||
+    Object.keys(dirty.documents).length ||
+    Object.keys(dirty.shares).length
+  );
 
   // Refresh metadata signature if we pushed anything
   if (pushMeta || pushFolders.length || pushCats.length || pushDocs.length || pushShares.length || delFolderIds.length || delCatIds.length || delDocIds.length || delShareIds.length) {
@@ -2558,15 +2643,17 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
 
   state.cloudSyncAt = Date.now();
   SYNC.connected = true;
-  SYNC.error = null;
-  if (notify) toast('Vault synced across devices', 'ok');
+  SYNC.error = pushHadFailure ? 'Some changes pending retry' : null;
+  if (notify) toast(pushHadFailure ? 'Synced with pending retries' : 'Vault synced across devices', pushHadFailure ? 'info' : 'ok');
   updateCloudBtn();
 
   if (state.authed) {
+    const activeEl = document.activeElement;
+    const typingInPvSide = activeEl && activeEl.closest && activeEl.closest('#pvSide') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
     if (activePreviewDeleted) {
       closeAllModals();
       toast('Document was removed on another device', 'info');
-    } else if (activePreviewChanged) {
+    } else if (activePreviewChanged && !typingInPvSide) {
       showPreview();
     }
     render();
@@ -2581,14 +2668,21 @@ async function pullServerState(notify = false) {
 }
 
 async function pullLatestIfStale() {
-  if (SYNC.syncing) return;
+  if (SYNC.syncing || SYNC.uploadingCount > 0) {
+    SYNC.queuedPull = true;
+    return;
+  }
   const vid = ensureVaultId();
+  SYNC.queuedPull = false;
   try {
     const snap = await fetchRtdbMetadataNodes(vid);
+    SYNC.lastFetchAt = Date.now();
     SYNC.connected = true;
-    SYNC.error = null;
-    if (snap.sig !== SYNC.lastMetaSig) {
+    if (!SYNC.needsSync) SYNC.error = null;
+    const mustSync = snap.sig !== SYNC.lastMetaSig || (await hasDirtyEntries());
+    if (mustSync) {
       SYNC.syncing = true;
+      updateCloudBtn();
       try {
         await applyRemoteRtdbSnapshot(vid, snap, false);
       } finally {
@@ -2598,7 +2692,16 @@ async function pullLatestIfStale() {
     } else {
       updateCloudBtn();
     }
-  } catch (_) {}
+  } catch (err) {
+    SYNC.error = err && err.message ? err.message : 'Sync failed';
+    SYNC.connected = false;
+    updateCloudBtn();
+  } finally {
+    if (SYNC.queuedPull && !SYNC.syncing && SYNC.uploadingCount === 0) {
+      SYNC.queuedPull = false;
+      setTimeout(() => pullLatestIfStale(), 120);
+    }
+  }
 }
 
 function closeSse() {
@@ -2610,27 +2713,41 @@ function closeSse() {
     try { SYNC.rtdbSse.close(); } catch (_) {}
     SYNC.rtdbSse = null;
   }
+  if (SYNC.rtdbFolderSse) {
+    try { SYNC.rtdbFolderSse.close(); } catch (_) {}
+    SYNC.rtdbFolderSse = null;
+  }
 }
 
 function connectSse() {
   closeSse();
   if (typeof EventSource === 'undefined') return;
   const vid = ensureVaultId();
-  // 1. Primary Firebase RTDB SSE listener for instant desktop <-> mobile document updates
+  const triggerSsePull = debounce(e => {
+    try {
+      const parsed = e && e.data ? JSON.parse(e.data) : null;
+      if (parsed && parsed.path === '/' && Date.now() - SYNC.lastFetchAt < 500 && !SYNC.needsSync) return;
+    } catch (_) {}
+    SYNC.connected = true;
+    updateCloudBtn();
+    pullLatestIfStale();
+  }, 120);
+
+  // 1. Primary Firebase RTDB SSE listeners (documents + folders) for instant cross-device updates
   try {
     const es = new EventSource(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/documents.json`);
-    const onRtdbEvent = () => {
-      SYNC.connected = true;
-      SYNC.error = null;
-      updateCloudBtn();
-      pullLatestIfStale();
-    };
-    es.addEventListener('put', onRtdbEvent);
-    es.addEventListener('patch', onRtdbEvent);
-    es.onerror = () => {
-      // Mobile browsers may suspend EventSource in background; polling & resume handle recovery cleanly
-    };
+    es.addEventListener('put', triggerSsePull);
+    es.addEventListener('patch', triggerSsePull);
+    es.onerror = () => {};
     SYNC.rtdbSse = es;
+  } catch (_) {}
+
+  try {
+    const fes = new EventSource(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/folders.json`);
+    fes.addEventListener('put', triggerSsePull);
+    fes.addEventListener('patch', triggerSsePull);
+    fes.onerror = () => {};
+    SYNC.rtdbFolderSse = fes;
   } catch (_) {}
 
   // 2. Optional same-origin server SSE
@@ -2649,7 +2766,7 @@ function startPolling() {
     if (document.visibilityState === 'visible') {
       pullLatestIfStale();
     }
-  }, 2500);
+  }, 2000);
 }
 
 async function runRtdbSync(notify = false) {
@@ -2845,12 +2962,16 @@ async function ensureDocBlob(doc) {
 }
 
 const syncQueue = fn => {
-  Promise.resolve(fn()).catch(err => {
-    console.warn('Sync mutation deferred:', err && err.message ? err.message : err);
-    SYNC.error = err && err.message ? err.message : 'Sync failed';
-    updateCloudBtn();
-    if (state.view === 'settings') render();
-  });
+  _syncChain = _syncChain
+    .then(() => Promise.resolve(fn()))
+    .catch(err => {
+      console.warn('Sync mutation deferred:', err && err.message ? err.message : err);
+      SYNC.error = err && err.message ? err.message : 'Sync failed';
+      SYNC.needsSync = true;
+      updateCloudBtn();
+      if (state.view === 'settings') render();
+    });
+  return _syncChain;
 };
 
 async function pushDocMeta(doc) {
@@ -2996,8 +3117,9 @@ const saveCategories = () => kvSet('categories', state.categories);
 const saveShares = () => kvSet('shares', state.shares);
 const saveSettings = async (syncCloud = true) => {
   state.settings.metaUpdatedAt = nextTs(state.settings.metaUpdatedAt);
+  if (syncCloud) SYNC.metaDirty = true;
   await kvSet('settings', state.settings);
-  if (syncCloud) syncQueue(() => pushMetaRemote());
+  if (syncCloud) syncQueue(() => pushMetaRemote().then(() => { SYNC.metaDirty = false; }));
 };
 
 function logActivity(type, text) {
@@ -3461,6 +3583,11 @@ function navigate(view) {
 }
 
 function render() {
+  const prevActive = document.activeElement;
+  const searchWasFocused = prevActive && prevActive.id === 'search';
+  const searchSelStart = searchWasFocused ? prevActive.selectionStart : null;
+  const searchSelEnd = searchWasFocused ? prevActive.selectionEnd : null;
+
   renderNav();
   updateStorageUI();
   const v = state.view;
@@ -3474,6 +3601,16 @@ function render() {
   else if (v === 'settings') html = viewSettings();
   $('#view').innerHTML = html;
   afterRender();
+
+  if (searchWasFocused) {
+    const nextSearch = $('#search');
+    if (nextSearch) {
+      nextSearch.focus();
+      if (searchSelStart != null && nextSearch.setSelectionRange) {
+        try { nextSearch.setSelectionRange(searchSelStart, searchSelEnd); } catch (_) {}
+      }
+    }
+  }
 }
 
 function afterRender() {
@@ -4034,9 +4171,12 @@ async function purgeDoc(id) {
   if (!ok) return;
   await dbDel('docs', id);
   await dbDel('blobs', id);
-  state.tombstones.documents[id] = Date.now();
-  await kvSet('tombstones', state.tombstones);
+  const now = Date.now();
+  state.tombstones.documents[id] = now;
   const removedShares = state.shares.filter(s => s.docId === id);
+  for (const s of removedShares) state.tombstones.shares[s.id] = now;
+  SYNC.needsSync = true;
+  await kvSet('tombstones', state.tombstones);
   state.docs = state.docs.filter(x => x.id !== id);
   state.shares = state.shares.filter(s => s.docId !== id);
   await saveShares();
@@ -4111,15 +4251,20 @@ async function replaceDocFile(id, file) {
   await markDirty('documents', d.id, true);
   const vid = ensureVaultId();
   syncQueue(async () => {
-    if (blob.size <= MAX_RTDB_FILE_SIZE) {
-      await uploadRtdbFileData(vid, d.id, blob, thumb || '', now);
-    } else {
-      await deleteRtdbJson(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/files/${encodeURIComponent(rtdbCleanId(d.id))}.json`).catch(() => {});
+    SYNC.uploadingCount++;
+    try {
+      if (blob.size <= MAX_RTDB_FILE_SIZE) {
+        await uploadRtdbFileData(vid, d.id, blob, thumb || '', now);
+      } else {
+        await deleteRtdbJson(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(vid)}/files/${encodeURIComponent(rtdbCleanId(d.id))}.json`).catch(() => {});
+      }
+      if (SYNC.hasServer) {
+        await uploadServerBlobAndThumb(vid, d, blob, thumb || '', true).catch(() => {});
+      }
+      await pushDocMeta(d);
+    } finally {
+      SYNC.uploadingCount = Math.max(0, SYNC.uploadingCount - 1);
     }
-    if (SYNC.hasServer) {
-      await uploadServerBlobAndThumb(vid, d, blob, thumb || '', true).catch(() => {});
-    }
-    await pushDocMeta(d);
   });
   logActivity('replace', `Replaced ${d.name}`);
   closeAllModals();
@@ -4244,71 +4389,79 @@ async function handleFiles(fileList) {
   let added = 0;
   const vid = ensureVaultId();
   if (SYNC.backend === 'detecting') await detectSyncBackend();
-
-  for (const file of files) {
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    const row = document.createElement('div');
-    row.className = 'up-row';
-    row.innerHTML = `<div class="n"><span>${esc(file.name)}</span><span class="st mono muted">Queued</span></div><div class="bar"><span style="width:10%"></span></div>`;
-    $('#upRows', panel).appendChild(row);
-    const setProg = (p, txt) => {
-      $('.bar>span', row).style.width = p + '%';
-      $('.st', row).textContent = txt;
-    };
-
-    if (!ALLOWED_EXT.includes(ext)) { row.classList.add('err'); setProg(100, 'Unsupported'); continue; }
-    if (file.size > MAX_FILE_SIZE) { row.classList.add('err'); setProg(100, 'Too large'); continue; }
-    if (s.total && used + file.size > s.total) { row.classList.add('err'); setProg(100, 'No space'); continue; }
-
-    try {
-      setProg(30, 'Reading');
-      const blob = file.slice(0, file.size, file.type || MIME[ext] || 'application/octet-stream');
-      const thumb = await makeThumb(blob, ext);
-      setProg(55, 'Saving');
-      const activeCat = (state.view === 'categories' && state.categoryRoute !== 'root')
-        ? state.categoryRoute
-        : (state.filters.cat !== 'all' ? state.filters.cat : null);
-      const now = Date.now();
-      const doc = {
-        id: uid(), name: file.name, size: file.size,
-        type: blob.type || MIME[ext] || 'application/octet-stream',
-        ext: ext.toUpperCase(), categoryId: activeCat || guessCategory(ext, file.name),
-        folderId: state.view === 'folders' && state.folderRoute !== 'root' && state.folderRoute !== 'unfiled' ? state.folderRoute : null,
-        favorite: false, tags: [], description: '',
-        createdAt: now, openedAt: 0, deletedAt: null, updatedAt: now,
-        fileVersion: 1, fileUpdatedAt: now, hasThumb: !!thumb, hasFile: true, cloudOnly: false, thumb
+  SYNC.uploadingCount++;
+  try {
+    for (const file of files) {
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const row = document.createElement('div');
+      row.className = 'up-row';
+      row.innerHTML = `<div class="n"><span>${esc(file.name)}</span><span class="st mono muted">Queued</span></div><div class="bar"><span style="width:10%"></span></div>`;
+      $('#upRows', panel).appendChild(row);
+      const setProg = (p, txt) => {
+        $('.bar>span', row).style.width = p + '%';
+        $('.st', row).textContent = txt;
       };
-      await putCachedBlob(doc.id, blob, 1, now);
-      state.docs.push(doc);
-      await dbPut('docs', doc);
-      await markDirty('documents', doc.id, true);
 
-      // Binary & thumb upload BEFORE metadata so mobile browsers never see a doc without its file
-      setProg(80, 'Syncing');
+      if (!ALLOWED_EXT.includes(ext)) { row.classList.add('err'); setProg(100, 'Unsupported'); continue; }
+      if (file.size > MAX_FILE_SIZE) { row.classList.add('err'); setProg(100, 'Too large'); continue; }
+      if (s.total && used + file.size > s.total) { row.classList.add('err'); setProg(100, 'No space'); continue; }
+
       try {
-        if (blob.size <= MAX_RTDB_FILE_SIZE) {
-          await uploadRtdbFileData(vid, doc.id, blob, thumb || '', now);
-        }
-        if (SYNC.hasServer) {
-          await uploadServerBlobAndThumb(vid, doc, blob, thumb || '', false).catch(() => {});
-        }
-        await pushDocMeta(doc);
-      } catch (syncErr) {
-        console.warn('Upload sync queued:', syncErr);
-      }
+        setProg(30, 'Reading');
+        const blob = file.slice(0, file.size, file.type || MIME[ext] || 'application/octet-stream');
+        const thumb = await makeThumb(blob, ext);
+        setProg(55, 'Saving');
+        const activeCat = (state.view === 'categories' && state.categoryRoute !== 'root')
+          ? state.categoryRoute
+          : (state.filters.cat !== 'all' ? state.filters.cat : null);
+        const now = Date.now();
+        const doc = {
+          id: uid(), name: file.name, size: file.size,
+          type: blob.type || MIME[ext] || 'application/octet-stream',
+          ext: ext.toUpperCase(), categoryId: activeCat || guessCategory(ext, file.name),
+          folderId: state.view === 'folders' && state.folderRoute !== 'root' && state.folderRoute !== 'unfiled' ? state.folderRoute : null,
+          favorite: false, tags: [], description: '',
+          createdAt: now, openedAt: 0, deletedAt: null, updatedAt: now,
+          fileVersion: 1, fileUpdatedAt: now, hasThumb: !!thumb, hasFile: true, cloudOnly: false, thumb
+        };
+        await putCachedBlob(doc.id, blob, 1, now);
+        state.docs.push(doc);
+        await dbPut('docs', doc);
+        await markDirty('documents', doc.id, true);
 
-      used += file.size;
-      added++;
-      setProg(100, 'Done');
-      logActivity('upload', `Uploaded ${doc.name}`);
-    } catch (err) {
-      row.classList.add('err');
-      setProg(100, 'Failed');
+        // Binary & thumb upload BEFORE metadata so mobile browsers never see a doc without its file
+        setProg(80, 'Syncing');
+        try {
+          if (blob.size <= MAX_RTDB_FILE_SIZE) {
+            await uploadRtdbFileData(vid, doc.id, blob, thumb || '', now);
+          }
+          if (SYNC.hasServer) {
+            await uploadServerBlobAndThumb(vid, doc, blob, thumb || '', false).catch(() => {});
+          }
+          await pushDocMeta(doc);
+        } catch (syncErr) {
+          console.warn('Upload sync queued:', syncErr);
+          SYNC.needsSync = true;
+          SYNC.error = syncErr && syncErr.message ? syncErr.message : 'Sync pending';
+          updateCloudBtn();
+        }
+
+        used += file.size;
+        added++;
+        setProg(100, 'Done');
+        logActivity('upload', `Uploaded ${doc.name}`);
+      } catch (err) {
+        row.classList.add('err');
+        setProg(100, 'Failed');
+      }
     }
+  } finally {
+    SYNC.uploadingCount = Math.max(0, SYNC.uploadingCount - 1);
   }
   await refreshStorage();
   render();
   if (added) toast(`${added} document(s) uploaded`, 'ok');
+  if (SYNC.queuedPull) pullLatestIfStale();
   setTimeout(() => {
     if (uploadPanelEl) { uploadPanelEl.remove(); uploadPanelEl = null; }
   }, 3400);
@@ -4604,6 +4757,7 @@ async function createShare(docId, expiryHours, password, allowDownload) {
   }
   state.shares.push(share);
   await saveShares();
+  await markDirty('shares', share.id, true);
   syncQueue(() => pushShareRemote(share));
   logActivity('share', `Created share link for ${(state.docs.find(d => d.id === docId) || {}).name || 'document'}`);
   closeAllModals();
@@ -4918,6 +5072,7 @@ function enterApp() {
   applyTheme();
   render();
   resetIdle();
+  if (SYNC.started) pullLatestIfStale();
 }
 async function changePass() {
   const p1 = await promptModal('Enter new passcode', '', 'Minimum 4 characters', true);
@@ -5005,6 +5160,7 @@ document.addEventListener('click', async e => {
         const folder = { id: uid(), name: name.trim(), createdAt: now, updatedAt: now };
         state.folders.push(folder);
         await saveFolders();
+        await markDirty('folders', folder.id, true);
         syncQueue(() => pushFolderRemote(folder));
         logActivity('folder', `Created folder ${name.trim()}`);
         render(); toast('Folder created', 'ok');
@@ -5037,6 +5193,7 @@ document.addEventListener('click', async e => {
         f.name = name.trim();
         f.updatedAt = Date.now();
         await saveFolders();
+        await markDirty('folders', f.id, true);
         syncQueue(() => pushFolderRemote(f));
         render(); toast('Folder renamed', 'ok');
       }
@@ -5050,6 +5207,7 @@ document.addEventListener('click', async e => {
       if (!ok) break;
       state.folders = state.folders.filter(x => x.id !== id);
       state.tombstones.folders[id] = Date.now();
+      SYNC.needsSync = true;
       await kvSet('tombstones', state.tombstones);
       await saveFolders();
       for (const d of state.docs) {
@@ -5076,6 +5234,7 @@ document.addEventListener('click', async e => {
       const cat = { id: 'cat-' + uid(), name, icon: ic, custom: true, updatedAt: Date.now() };
       state.categories.push(cat);
       await saveCategories();
+      await markDirty('categories', cat.id, true);
       syncQueue(() => pushCategoryRemote(cat));
       closeAllModals(); render(); toast('Category created', 'ok');
       break;
@@ -5087,6 +5246,7 @@ document.addEventListener('click', async e => {
         c.icon = el.dataset.icon;
         c.updatedAt = Date.now();
         await saveCategories();
+        await markDirty('categories', c.id, true);
         syncQueue(() => pushCategoryRemote(c));
         closeAllModals();
         render();
@@ -5104,7 +5264,10 @@ document.addEventListener('click', async e => {
         c.name = name.trim();
         c.updatedAt = Date.now();
         await saveCategories();
-        if (c.custom) syncQueue(() => pushCategoryRemote(c));
+        if (c.custom) {
+          await markDirty('categories', c.id, true);
+          syncQueue(() => pushCategoryRemote(c));
+        }
         render(); toast('Category renamed', 'ok');
       }
       break;
@@ -5116,6 +5279,7 @@ document.addEventListener('click', async e => {
       if (!ok) break;
       state.categories = state.categories.filter(x => x.id !== id);
       state.tombstones.categories[id] = Date.now();
+      SYNC.needsSync = true;
       await kvSet('tombstones', state.tombstones);
       await saveCategories();
       for (const d of state.docs) {
@@ -5137,6 +5301,7 @@ document.addEventListener('click', async e => {
       for (const d of trashed) {
         await dbDel('docs', d.id); await dbDel('blobs', d.id);
         state.tombstones.documents[d.id] = now;
+        SYNC.needsSync = true;
         syncQueue(() => removeDocRemote(d.id));
       }
       await kvSet('tombstones', state.tombstones);
@@ -5154,6 +5319,7 @@ document.addEventListener('click', async e => {
       if (!ok) break;
       s.revoked = true; s.updatedAt = Date.now();
       await saveShares();
+      await markDirty('shares', s.id, true);
       syncQueue(() => pushShareRemote(s));
       render(); toast('Link revoked', 'ok');
       break;
@@ -5161,6 +5327,7 @@ document.addEventListener('click', async e => {
     case 'delete-share': {
       state.shares = state.shares.filter(x => x.id !== id);
       state.tombstones.shares[id] = Date.now();
+      SYNC.needsSync = true;
       await kvSet('tombstones', state.tombstones);
       await saveShares();
       syncQueue(() => removeShareRemote(id));
@@ -5178,6 +5345,7 @@ document.addEventListener('click', async e => {
         SYNC.lastMetaSig = '';
       }
       state.settings.vaultId = DEFAULT_VAULT_ID;
+      state.settings.vaultManual = false;
       state.serverRevision = 0;
       await kvSet('settings', state.settings);
       try { history.replaceState(null, '', location.pathname + location.hash); } catch (_) {}
@@ -5198,6 +5366,7 @@ document.addEventListener('click', async e => {
           SYNC.lastMetaSig = '';
         }
         state.settings.vaultId = cleaned;
+        state.settings.vaultManual = cleaned !== DEFAULT_VAULT_ID;
         state.serverRevision = 0;
         await kvSet('settings', state.settings);
         try {
@@ -5431,9 +5600,67 @@ window.addEventListener('online', handleResumeSync);
       await kvSet('dirtyIds', { folders: {}, categories: {}, documents: {}, shares: {} });
     }
     state.settings.vaultId = trimmed;
+    state.settings.vaultManual = trimmed !== DEFAULT_VAULT_ID;
     await kvSet('settings', state.settings);
     if (!location.search.includes('vault=')) {
       try { history.replaceState(null, '', location.pathname + '?vault=' + encodeURIComponent(state.settings.vaultId) + location.hash); } catch (_) {}
+    }
+  } else if (!state.settings.vaultManual && state.settings.vaultId && state.settings.vaultId !== DEFAULT_VAULT_ID) {
+    // Automatically unify devices that previously generated separate random vault IDs onto the shared default vault
+    const legacyVid = state.settings.vaultId.trim();
+    state.settings.vaultId = DEFAULT_VAULT_ID;
+    state.settings.migratedLegacyVault = legacyVid;
+    await setSyncedMap({ folders: {}, categories: {}, documents: {}, shares: {} });
+    await kvSet('dirtyIds', { folders: {}, categories: {}, documents: {}, shares: {} });
+    await kvSet('settings', state.settings);
+    if (isValidVaultId(legacyVid)) {
+      try {
+        const legacySnap = await fetchRtdbMetadataNodes(legacyVid);
+        const r = legacySnap && legacySnap.raw ? legacySnap.raw : {};
+        for (const rf of Object.values(r.folders || {})) {
+          if (rf && rf.id && !state.folders.some(x => x.id === rf.id)) state.folders.push(rf);
+        }
+        for (const rc of Object.values(r.categories || {})) {
+          if (rc && rc.id && rc.custom && !state.categories.some(x => x.id === rc.id)) state.categories.push(rc);
+        }
+        for (const rd of Object.values(r.documents || {})) {
+          if (rd && rd.id && !state.docs.some(x => x.id === rd.id)) {
+            const doc = {
+              id: String(rd.id), name: String(rd.name || 'Document'), ext: String(rd.ext || 'FILE'),
+              type: String(rd.type || 'application/octet-stream'), size: Number(rd.size) || 0,
+              categoryId: String(rd.categoryId || 'personal'), folderId: rd.folderId ? String(rd.folderId) : null,
+              favorite: !!rd.favorite, tags: Array.isArray(rd.tags) ? rd.tags.map(String) : [],
+              description: String(rd.description || ''), createdAt: Number(rd.createdAt) || Date.now(),
+              openedAt: Number(rd.openedAt) || 0, deletedAt: Number(rd.deletedAt) ? Number(rd.deletedAt) : null,
+              updatedAt: Number(rd.updatedAt) || Date.now(), fileVersion: 1, fileUpdatedAt: 0,
+              hasThumb: true, hasFile: true, thumb: null, cloudOnly: true
+            };
+            try {
+              const fr = await fetchNoCache(`${RTDB_FALLBACK_URL}/vaults/${encodeURIComponent(legacyVid)}/files/${encodeURIComponent(rtdbCleanId(doc.id))}.json`);
+              if (fr.ok) {
+                const fval = await fr.json();
+                if (fval && fval.chunks) {
+                  const cnt = Number(fval.chunkCount) || Object.keys(fval.chunks).length;
+                  let b64 = '';
+                  for (let i = 0; i < cnt; i++) b64 += String(fval.chunks[String(i)] || '');
+                  const b = base64ToBlob(b64, fval.mime || doc.type);
+                  const fUt = Number(fval.updatedAt) || doc.updatedAt || Date.now();
+                  doc.thumb = fval.thumb || (await makeThumb(b, (doc.ext || '').toLowerCase()));
+                  doc.fileUpdatedAt = fUt;
+                  doc.cloudOnly = false;
+                  await putCachedBlob(doc.id, b, 1, fUt);
+                }
+              }
+            } catch (_) {}
+            state.docs.push(doc);
+            await dbPut('docs', doc);
+          }
+        }
+        for (const rs of Object.values(r.shares || {})) {
+          if (rs && rs.id && !state.shares.some(x => x.id === rs.id)) state.shares.push(rs);
+        }
+        await saveFolders(); await saveCategories(); await saveShares();
+      } catch (_) {}
     }
   }
 
