@@ -1783,11 +1783,12 @@ const NAV = [
 ];
 const MOBILE_NAV = ['dashboard', 'documents', 'folders', 'categories', 'settings'];
 const SEG_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#6366f1', '#e11d48', '#64748b'];
+const DEFAULT_LIMIT_GB = 10;
 
 const state = {
   docs: [], folders: [], categories: [], shares: [], activity: [],
   tombstones: { folders: {}, categories: {}, documents: {}, shares: {} },
-  settings: { theme: 'light', timeout: 15, limitGB: 0, autoBackup: false, passHash: null, passSalt: null, skipAuth: false, vaultId: DEFAULT_VAULT_ID, vaultManual: false, migratedLegacyVault: '', metaUpdatedAt: 0 },
+  settings: { theme: 'light', timeout: 15, limitGB: DEFAULT_LIMIT_GB, autoBackup: false, passHash: null, passSalt: null, skipAuth: false, vaultId: DEFAULT_VAULT_ID, vaultManual: false, migratedLegacyVault: '', metaUpdatedAt: 0 },
   view: 'dashboard',
   folderRoute: 'root',
   categoryRoute: 'root',
@@ -2092,10 +2093,11 @@ const nonNegInt = (val, fallback = 0, max = Number.MAX_SAFE_INTEGER) => {
 };
 
 function serializeRtdbMeta(settings) {
+  const gb = nonNegInt(settings.limitGB, DEFAULT_LIMIT_GB, 1000);
   return {
     theme: settings.theme === 'dark' ? 'dark' : 'light',
     timeout: nonNegInt(settings.timeout, 15, 1440),
-    limitGB: nonNegInt(settings.limitGB, 0, 1000),
+    limitGB: gb > 0 ? gb : DEFAULT_LIMIT_GB,
     updatedAt: nonNegInt(settings.metaUpdatedAt || Date.now(), Date.now())
   };
 }
@@ -2673,7 +2675,7 @@ async function applyRemoteServerSnapshot(vid, srvState, rtdbKnown = null) {
   if (rMeta && typeof rMeta === 'object' && (Number(rMeta.updatedAt) || 0) > (state.settings.metaUpdatedAt || 0)) {
     state.settings.theme = rMeta.theme === 'dark' ? 'dark' : 'light';
     state.settings.timeout = typeof rMeta.timeout === 'number' ? rMeta.timeout : state.settings.timeout;
-    state.settings.limitGB = typeof rMeta.limitGB === 'number' ? rMeta.limitGB : state.settings.limitGB;
+    state.settings.limitGB = (typeof rMeta.limitGB === 'number' && rMeta.limitGB > 0) ? Math.min(1000, Math.round(rMeta.limitGB)) : DEFAULT_LIMIT_GB;
     state.settings.metaUpdatedAt = Number(rMeta.updatedAt);
     applyTheme();
     changed = true;
@@ -3030,12 +3032,13 @@ async function applyRemoteRtdbSnapshot(vid, snap, notify = false) {
   let pushMeta = false;
   if (rMeta && typeof rMeta === 'object' && (Number(rMeta.updatedAt) || 0) >= (state.settings.metaUpdatedAt || 0)) {
     const nextTheme = rMeta.theme === 'dark' ? 'dark' : 'light';
-    if (state.settings.theme !== nextTheme || state.settings.timeout !== rMeta.timeout || state.settings.limitGB !== rMeta.limitGB) {
+    const nextLimitGB = (typeof rMeta.limitGB === 'number' && rMeta.limitGB > 0) ? Math.min(1000, Math.round(rMeta.limitGB)) : DEFAULT_LIMIT_GB;
+    if (state.settings.theme !== nextTheme || state.settings.timeout !== rMeta.timeout || state.settings.limitGB !== nextLimitGB) {
       localChanged = true;
     }
     state.settings.theme = nextTheme;
     state.settings.timeout = typeof rMeta.timeout === 'number' ? rMeta.timeout : state.settings.timeout;
-    state.settings.limitGB = typeof rMeta.limitGB === 'number' ? rMeta.limitGB : state.settings.limitGB;
+    state.settings.limitGB = nextLimitGB;
     state.settings.metaUpdatedAt = Number(rMeta.updatedAt) || state.settings.metaUpdatedAt;
     applyTheme();
   } else if (!rMeta || (state.settings.metaUpdatedAt || 0) > (Number(rMeta.updatedAt) || 0)) {
@@ -3937,7 +3940,7 @@ function logActivity(type, text) {
 
 const activeDocs = () => state.docs.filter(d => !d.deletedAt);
 const trashedDocs = () => state.docs.filter(d => !!d.deletedAt);
-const limitBytes = () => state.settings.limitGB > 0 ? state.settings.limitGB * 1e9 : (state.quota || 0);
+const limitBytes = () => (state.settings.limitGB > 0 ? state.settings.limitGB : DEFAULT_LIMIT_GB) * 1024 * 1024 * 1024;
 const catName = id => (state.categories.find(c => c.id === id) || {}).name || 'Uncategorised';
 const folderName = id => (state.folders.find(f => f.id === id) || {}).name || null;
 
@@ -4438,12 +4441,17 @@ function afterRender() {
       let val = el.type === 'checkbox'
         ? (key === 'theme' ? (el.checked ? 'dark' : 'light') : el.checked)
         : (el.type === 'number' || el.tagName === 'SELECT' ? (key === 'timeout' || key === 'limitGB' ? Number(el.value) || 0 : el.value) : el.value);
+      if (key === 'limitGB') {
+        val = Math.max(1, Math.min(1000, Math.round(Number(val) || DEFAULT_LIMIT_GB)));
+        el.value = String(val);
+      }
       state.settings[key] = val;
       await saveSettings();
       if (key === 'theme') applyTheme();
       if (key === 'timeout') resetIdle();
+      if (key === 'limitGB') { updateStorageUI(); render(); }
       toast('Settings saved', 'ok');
-      if (el.dataset.rerender) render();
+      if (el.dataset.rerender && key !== 'limitGB') render();
     };
   });
 
@@ -4830,8 +4838,8 @@ function viewSettings() {
         <strong class="mono">${s.total ? fmtBytes(s.free) : '—'}</strong>
       </div>
       <div class="set-row">
-        <div><div class="lbl">Storage limit (GB)</div><div class="desc">Set 0 to follow browser storage quota.</div></div>
-        <input type="number" min="0" step="1" value="${state.settings.limitGB}" data-setting="limitGB" class="mono" style="width:90px;text-align:right">
+        <div><div class="lbl">Storage limit (GB)</div><div class="desc">Shared capacity across all devices (default 10 GB).</div></div>
+        <input type="number" min="1" max="1000" step="1" value="${state.settings.limitGB > 0 ? state.settings.limitGB : DEFAULT_LIMIT_GB}" data-setting="limitGB" class="mono" style="width:90px;text-align:right">
       </div>
     </div>
 
@@ -6464,8 +6472,13 @@ window.addEventListener('online', handleResumeSync);
   state.activity = await kvGet('activity', []);
   state.tombstones = await kvGet('tombstones', { folders: {}, categories: {}, documents: {}, shares: {} });
   const saved = await kvGet('settings', null);
-  if (saved) state.settings = Object.assign(state.settings, saved);
-  else state.settings.theme = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  if (saved) {
+    state.settings = Object.assign(state.settings, saved);
+    if (!state.settings.limitGB || state.settings.limitGB <= 0) {
+      state.settings.limitGB = DEFAULT_LIMIT_GB;
+      await kvSet('settings', state.settings);
+    }
+  } else state.settings.theme = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 
   const urlVault = new URLSearchParams(location.search).get('vault') || new URLSearchParams(location.hash.replace(/^#/, '')).get('vault');
   if (urlVault && isValidVaultId(urlVault.trim())) {
