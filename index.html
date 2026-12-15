@@ -1582,8 +1582,9 @@ function fmtBytes(n) {
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0, v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return (v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)) + ' ' + u[i];
+  return (v >= 10 || i === 0 ? String(Math.round(v)) : v.toFixed(1).replace(/\.0$/, '')) + ' ' + u[i];
 }
+const fmtPct = n => Number(n || 0).toFixed(1).replace(/\.0$/, '');
 const fmtDate = ts => ts ? new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
 const fmtDateTime = ts => ts ? new Date(ts).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 function relTime(ts) {
@@ -4532,7 +4533,7 @@ function viewDashboard() {
     <div class="stat">
       <div class="stat-top"><span>Storage used</span>${icon('drive')}</div>
       <div class="stat-val">${fmtBytes(s.used)}</div>
-      <div class="stat-sub">${s.pct.toFixed(1)}% of capacity</div>
+      <div class="stat-sub">${fmtPct(s.pct)}% of capacity</div>
     </div>
     <div class="stat">
       <div class="stat-top"><span>Available</span>${icon('drive')}</div>
@@ -4827,7 +4828,7 @@ function viewSettings() {
     </div>
 
     <div class="panel">
-      <div class="panel-head"><h3>Storage Capacity</h3><span class="mono muted" style="font-size:12px">${s.pct.toFixed(1)}% used</span></div>
+      <div class="panel-head"><h3>Storage Capacity</h3><span class="mono muted" style="font-size:12px">${fmtPct(s.pct)}% used</span></div>
       <div class="bar" style="height:9px;margin-bottom:14px"><span style="width:${s.pct.toFixed(1)}%"></span></div>
       <div class="set-row">
         <div class="lbl">Used (${s.count} docs)</div>
