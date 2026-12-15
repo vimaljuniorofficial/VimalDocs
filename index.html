@@ -6062,7 +6062,6 @@ function handleRemotePasscodeChange(hadPass) {
       if (state.settings.passHash) {
         showLockScreen(false);
         $('#lockPass').value = '';
-        $('#lockErr').textContent = hadPass ? 'Passcode updated on another device. Enter new passcode.' : 'Passcode set on another device.';
       } else if (state.settings.skipAuth) {
         enterApp();
       } else {
