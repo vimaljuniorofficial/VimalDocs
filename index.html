@@ -1526,7 +1526,7 @@
           <div class="topbar-title" id="topbarTitle">Dashboard</div>
         </div>
         <div class="topbar-actions">
-          <button type="button" class="btn sm" id="cloudBtn" data-action="cloud-auth" title="Cloud Sync &amp; Google Account"></button>
+          <button type="button" class="btn sm" id="cloudBtn" data-action="rtdb-open" title="Realtime Database Sync"></button>
           <button type="button" class="btn icon hidden" id="topLockBtn" data-action="lock-now" title="Lock vault"></button>
           <button type="button" class="btn icon" id="themeBtn" data-action="toggle-theme" title="Toggle theme"></button>
           <button type="button" class="btn primary" id="topUploadBtn" data-action="upload"></button>
@@ -1646,7 +1646,6 @@ const ICONS = {
   receipt: '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8"/><path d="M12 17.5v-11"/>',
   key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
   cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
-  user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M8 16H3v5"/>',
   palette: '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>'
 };
@@ -1784,80 +1783,112 @@ async function hashPass(pass, saltHex) {
 /* ============================================================
    4. PERSISTENCE & DERIVED DATA
    ============================================================ */
-const fbClient = () => (window.VimalFirebase && window.VimalFirebase.isReady() && window.VimalFirebase.getUser() ? window.VimalFirebase : null);
-const cloudRun = fn => {
-  try { Promise.resolve(fn()).catch(err => console.error('Cloud sync failed:', err)); }
-  catch (err) { console.error('Cloud sync failed:', err); }
+const rtdbApi = () => window.VimalRTDB || null;
+const rtdbRun = fn => {
+  try {
+    Promise.resolve(fn()).catch(err => {
+      console.error('RTDB sync failed:', err);
+      updateCloudBtn();
+      if (state.view === 'settings') render();
+    });
+  } catch (err) { console.error('RTDB sync failed:', err); }
 };
+function ensureVaultId() {
+  const api = rtdbApi();
+  const valid = api && api.isValidVaultId ? api.isValidVaultId(state.settings.vaultId) : /^[a-zA-Z0-9_-]{24,64}$/.test(state.settings.vaultId || '');
+  if (valid) return state.settings.vaultId;
+  if (api && api.generateVaultId) {
+    state.settings.vaultId = api.generateVaultId();
+  } else {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+    const b = crypto.getRandomValues(new Uint8Array(32));
+    state.settings.vaultId = Array.from(b, x => chars[x % chars.length]).join('');
+  }
+  kvSet('settings', state.settings);
+  return state.settings.vaultId;
+}
 const saveDoc = async (doc, syncCloud = true) => {
   await dbPut('docs', doc);
-  const fb = syncCloud ? fbClient() : null;
-  if (fb) cloudRun(() => fb.upsertDoc(doc, new Set(state.folders.map(f => f.id))));
+  const api = syncCloud ? rtdbApi() : null;
+  if (api && state.settings.vaultId) rtdbRun(() => api.upsertDoc(state.settings.vaultId, doc, new Set(state.folders.map(f => f.id))));
 };
 const saveFolders = () => kvSet('folders', state.folders);
 const saveCategories = () => kvSet('categories', state.categories);
 const saveShares = () => kvSet('shares', state.shares);
 const saveSettings = async (syncCloud = true) => {
   await kvSet('settings', state.settings);
-  const fb = syncCloud ? fbClient() : null;
-  if (fb) cloudRun(() => fb.saveUserPrefs(state.settings));
+  const api = syncCloud ? rtdbApi() : null;
+  if (api && state.settings.vaultId) rtdbRun(() => api.saveMeta(state.settings.vaultId, state.settings));
 };
 
-let _cloudSyncing = false;
-let _syncedUid = null;
+let _rtdbSyncing = false;
+let _rtdbStarted = false;
 function updateCloudBtn() {
   const btn = $('#cloudBtn');
   if (!btn) return;
-  const api = window.VimalFirebase;
-  const user = api && api.getUser ? api.getUser() : null;
-  if (user) {
-    const label = (user.displayName || user.email || 'Account').split(' ')[0];
-    btn.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block;flex:none"></span><span>${esc(label)}</span>`;
-    btn.title = `Signed in as ${user.email || user.displayName}`;
-  } else {
-    btn.innerHTML = `${icon('cloud')}<span>Sign in</span>`;
-    btn.title = 'Sign in with Google for Firebase Cloud Sync';
-  }
+  const api = rtdbApi();
+  const err = api && api.getLastError ? api.getLastError() : null;
+  const connected = api && api.isConnected ? api.isConnected() : false;
+  const dotColor = err ? 'var(--danger)' : (connected ? 'var(--ok)' : 'var(--warn)');
+  const label = err ? 'Rules' : (connected ? 'Synced' : 'Sync');
+  btn.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:${dotColor};display:inline-block;flex:none"></span><span>${label}</span>`;
+  btn.title = err || (connected ? 'Connected to Firebase Realtime Database' : 'Firebase Realtime Database Sync');
 }
-async function runCloudSync(notify = false) {
-  const fb = fbClient();
-  if (!fb || _cloudSyncing) return;
-  _cloudSyncing = true;
+async function applyMergedVault(res, notify = false) {
+  if (!res) return;
+  state.folders = res.folders;
+  state.categories = res.categories;
+  state.docs = res.docs;
+  state.shares = res.shares;
+  if (res.meta) {
+    state.settings.theme = res.meta.theme || state.settings.theme;
+    state.settings.timeout = typeof res.meta.timeout === 'number' ? res.meta.timeout : state.settings.timeout;
+    state.settings.limitGB = typeof res.meta.limitGB === 'number' ? res.meta.limitGB : state.settings.limitGB;
+    applyTheme();
+  }
+  await kvSet('folders', state.folders);
+  await kvSet('categories', state.categories);
+  await kvSet('shares', state.shares);
+  await kvSet('settings', state.settings);
+  for (const d of state.docs) await dbPut('docs', d);
+  state.cloudSyncAt = res.syncedAt;
+  if (notify) toast('Synced with Realtime Database', 'ok');
+  updateCloudBtn();
+  if (state.authed) render();
+}
+function startRtdbLive() {
+  const api = rtdbApi();
+  const vid = ensureVaultId();
+  if (!api || !vid) return;
+  api.subscribeVault(
+    vid,
+    () => ({ folders: state.folders, categories: state.categories, docs: state.docs, shares: state.shares, settings: state.settings }),
+    merged => { applyMergedVault(merged, false); }
+  );
+}
+async function runRtdbSync(notify = false) {
+  const api = rtdbApi();
+  if (!api || _rtdbSyncing) return;
+  const vid = ensureVaultId();
+  _rtdbSyncing = true;
   if (state.view === 'settings') render();
   try {
-    const res = await fb.syncVault({
+    const res = await api.syncVault(vid, {
       folders: state.folders,
       categories: state.categories,
       docs: state.docs,
       shares: state.shares,
       settings: state.settings
     });
-    if (res) {
-      state.folders = res.folders;
-      state.categories = res.categories;
-      state.docs = res.docs;
-      state.shares = res.shares;
-      if (res.profile) {
-        state.settings.theme = res.profile.theme || state.settings.theme;
-        state.settings.timeout = typeof res.profile.timeout === 'number' ? res.profile.timeout : state.settings.timeout;
-        state.settings.limitGB = typeof res.profile.limitGB === 'number' ? res.profile.limitGB : state.settings.limitGB;
-        applyTheme();
-      }
-      await kvSet('folders', state.folders);
-      await kvSet('categories', state.categories);
-      await kvSet('shares', state.shares);
-      await kvSet('settings', state.settings);
-      for (const d of state.docs) await dbPut('docs', d);
-      state.cloudSyncAt = res.syncedAt;
-      if (notify) toast('Cloud vault synced', 'ok');
-    }
+    await applyMergedVault(res, notify);
+    startRtdbLive();
   } catch (err) {
     console.error(err);
-    if (notify) toast('Cloud sync failed', 'err');
+    if (notify) toast(err && err.message ? err.message : 'Sync failed', 'err');
   } finally {
-    _cloudSyncing = false;
+    _rtdbSyncing = false;
     updateCloudBtn();
-    if (state.authed) render();
+    if (state.authed && state.view === 'settings') render();
   }
 }
 
@@ -2664,44 +2695,42 @@ function viewTrash() {
 
 function viewSettings() {
   const s = stats();
-  const api = window.VimalFirebase;
-  const fbUser = api && api.getUser ? api.getUser() : null;
-  const syncTxt = _cloudSyncing
-    ? 'Syncing with Firestore…'
-    : (state.cloudSyncAt ? `Last synced ${relTime(state.cloudSyncAt)}` : 'Connected to Firebase Firestore');
+  const api = rtdbApi();
+  const vid = ensureVaultId();
+  const rtdbErr = api && api.getLastError ? api.getLastError() : null;
+  const rtdbConn = api && api.isConnected ? api.isConnected() : false;
+  const statusBadge = rtdbErr
+    ? `<span class="mono" style="font-size:11.5px;color:var(--danger)">● Rules required</span>`
+    : (rtdbConn ? `<span class="mono" style="font-size:11.5px;color:var(--ok)">● Connected</span>` : `<span class="mono muted" style="font-size:11.5px">Connecting…</span>`);
   return `
   <div class="page-head">
-    <div><h1>Settings</h1><p class="sub">Cloud sync, security, appearance, storage capacity, and vault backups.</p></div>
+    <div><h1>Settings</h1><p class="sub">Realtime Database sync, security, appearance, storage capacity, and vault backups.</p></div>
   </div>
   <div class="set-grid">
     <div class="panel" style="grid-column:1/-1">
       <div class="panel-head">
-        <h3>Firebase Cloud Sync</h3>
-        ${fbUser ? `<span class="mono" style="font-size:11.5px;color:var(--ok)">● Connected</span>` : `<span class="mono muted" style="font-size:11.5px">Local only</span>`}
+        <h3>Firebase Realtime Database Sync</h3>
+        ${statusBadge}
       </div>
-      ${fbUser ? `
-        <div class="set-row">
-          <div style="display:flex;align-items:center;gap:12px;min-width:0">
-            ${fbUser.photoURL ? `<img src="${esc(fbUser.photoURL)}" alt="" style="width:38px;height:38px;border-radius:10px;object-fit:cover;flex:none">` : `<div class="folder-ic" style="margin:0;width:38px;height:38px">${icon('user')}</div>`}
-            <div style="min-width:0">
-              <div class="lbl" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(fbUser.displayName || 'Google Account')}</div>
-              <div class="desc" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(fbUser.email || '')} · ${syncTxt}</div>
-            </div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn sm" data-action="fb-sync" ${_cloudSyncing ? 'disabled' : ''}>${icon('refresh')} ${_cloudSyncing ? 'Syncing…' : 'Sync now'}</button>
-            <button type="button" class="btn sm danger-outline" data-action="fb-signout">Sign out</button>
-          </div>
+      <div class="set-row">
+        <div style="min-width:0;flex:1">
+          <div class="lbl">Database endpoint</div>
+          <div class="desc mono" style="word-break:break-all">https://vimaldocs-88b6c-default-rtdb.asia-southeast1.firebasedatabase.app/</div>
+          ${rtdbErr ? `<div class="desc" style="color:var(--danger);margin-top:4px">${esc(rtdbErr)}</div>` : ''}
         </div>
-      ` : `
-        <div class="set-row">
-          <div>
-            <div class="lbl">Sign in with Google</div>
-            <div class="desc">Sync folders, custom categories, document metadata, and preferences securely to Firebase Firestore.</div>
-          </div>
-          <button type="button" class="btn sm primary" data-action="fb-signin">${icon('cloud')} Sign in with Google</button>
+        <button type="button" class="btn sm primary" data-action="rtdb-sync" ${_rtdbSyncing ? 'disabled' : ''}>${icon('refresh')} ${_rtdbSyncing ? 'Syncing…' : 'Sync now'}</button>
+      </div>
+      <div class="set-row">
+        <div style="min-width:0;flex:1">
+          <div class="lbl">Vault Sync Key</div>
+          <div class="desc">Use this same key on your phone and computer to sync folders, categories, and document metadata in real time.</div>
+          <div class="mono" style="font-size:12px;margin-top:6px;padding:6px 10px;border-radius:8px;background:var(--soft-2);border:1px solid var(--line);word-break:break-all">${esc(vid)}</div>
         </div>
-      `}
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn sm" data-action="rtdb-copy-key">${icon('copy')} Copy key</button>
+          <button type="button" class="btn sm" data-action="rtdb-link-key">${icon('key')} Enter key</button>
+        </div>
+      </div>
     </div>
     <div class="panel">
       <div class="panel-head"><h3>Security &amp; Appearance</h3></div>
@@ -2881,13 +2910,13 @@ async function purgeDoc(id) {
   if (!ok) return;
   await dbDel('docs', id);
   await dbDel('blobs', id);
-  const fb = fbClient();
-  if (fb) cloudRun(() => fb.removeDoc(id));
+  const api = rtdbApi();
+  if (api && state.settings.vaultId) rtdbRun(() => api.removeDoc(state.settings.vaultId, id));
   const removedShares = state.shares.filter(s => s.docId === id);
   state.docs = state.docs.filter(x => x.id !== id);
   state.shares = state.shares.filter(s => s.docId !== id);
   await saveShares();
-  if (fb) removedShares.forEach(s => cloudRun(() => fb.removeShare(s.id)));
+  if (api && state.settings.vaultId) removedShares.forEach(s => rtdbRun(() => api.removeShare(state.settings.vaultId, s.id)));
   logActivity('purge', `Permanently deleted ${d.name}`);
   render();
   toast('Deleted permanently', 'ok');
@@ -3294,7 +3323,7 @@ async function loadPreviewContent(doc, modalEl) {
     stage.innerHTML = `<div class="modal" style="text-align:center;max-width:360px">
       <div style="display:flex;justify-content:center;margin-bottom:14px">${sheetVisual(doc.ext)}</div>
       <h3 style="font-size:16px">${doc.cloudOnly ? 'Synced metadata only' : 'File data missing'}</h3>
-      <p class="desc">${doc.cloudOnly ? 'This document record was synced via Firebase. Upload or open the original file on the device where it was added.' : 'The local file binary could not be loaded.'}</p>
+      <p class="desc">${doc.cloudOnly ? 'This document record was synced via Firebase Realtime Database. Upload or open the original file on the device where it was added.' : 'The local file binary could not be loaded.'}</p>
     </div>`;
     return;
   }
@@ -3373,8 +3402,8 @@ async function createShare(docId, expiryHours, password, allowDownload) {
   }
   state.shares.push(share);
   await saveShares();
-  const fb = fbClient();
-  if (fb) cloudRun(() => fb.upsertShare(share));
+  const api = rtdbApi();
+  if (api && state.settings.vaultId) rtdbRun(() => api.upsertShare(state.settings.vaultId, share));
   logActivity('share', `Created share link for ${(state.docs.find(d => d.id === docId) || {}).name || 'document'}`);
   closeAllModals();
   const url = shareUrl(token);
@@ -3509,10 +3538,10 @@ async function restoreBackup(file) {
     for (const f of manifest.folders || []) if (!state.folders.some(x => x.id === f.id)) state.folders.push(f);
     for (const c of manifest.categories || []) if (!state.categories.some(x => x.id === c.id)) state.categories.push(c);
     await saveFolders(); await saveCategories();
-    const fb = fbClient();
-    if (fb) {
-      for (const f of state.folders) cloudRun(() => fb.upsertFolder(f));
-      for (const c of state.categories) if (c.custom) cloudRun(() => fb.upsertCategory(c));
+    const api = rtdbApi();
+    if (api && state.settings.vaultId) {
+      for (const f of state.folders) rtdbRun(() => api.upsertFolder(state.settings.vaultId, f));
+      for (const c of state.categories) if (c.custom) rtdbRun(() => api.upsertCategory(state.settings.vaultId, c));
     }
 
     let added = 0;
@@ -3728,8 +3757,8 @@ document.addEventListener('click', async e => {
         const folder = { id: uid(), name: name.trim(), createdAt: Date.now() };
         state.folders.push(folder);
         await saveFolders();
-        const fb = fbClient();
-        if (fb) cloudRun(() => fb.upsertFolder(folder));
+        const api = rtdbApi();
+        if (api && state.settings.vaultId) rtdbRun(() => api.upsertFolder(state.settings.vaultId, folder));
         logActivity('folder', `Created folder ${name.trim()}`);
         render(); toast('Folder created', 'ok');
       }
@@ -3760,8 +3789,8 @@ document.addEventListener('click', async e => {
       if (name && name.trim()) {
         f.name = name.trim();
         await saveFolders();
-        const fb = fbClient();
-        if (fb) cloudRun(() => fb.upsertFolder(f));
+        const api = rtdbApi();
+        if (api && state.settings.vaultId) rtdbRun(() => api.upsertFolder(state.settings.vaultId, f));
         render(); toast('Folder renamed', 'ok');
       }
       break;
@@ -3777,8 +3806,8 @@ document.addEventListener('click', async e => {
       for (const d of state.docs) {
         if (d.folderId === id) { d.folderId = null; await saveDoc(d); }
       }
-      const fb = fbClient();
-      if (fb) cloudRun(() => fb.removeFolder(id));
+      const api = rtdbApi();
+      if (api && state.settings.vaultId) rtdbRun(() => api.removeFolder(state.settings.vaultId, id));
       if (state.folderRoute === id) state.folderRoute = 'root';
       render(); toast('Folder deleted', 'ok');
       break;
@@ -3799,8 +3828,8 @@ document.addEventListener('click', async e => {
       const cat = { id: 'cat-' + uid(), name, icon: ic, custom: true };
       state.categories.push(cat);
       await saveCategories();
-      const fb = fbClient();
-      if (fb) cloudRun(() => fb.upsertCategory(cat));
+      const api = rtdbApi();
+      if (api && state.settings.vaultId) rtdbRun(() => api.upsertCategory(state.settings.vaultId, cat));
       closeAllModals(); render(); toast('Category created', 'ok');
       break;
     }
@@ -3810,8 +3839,8 @@ document.addEventListener('click', async e => {
       if (c && c.custom && el.dataset.icon) {
         c.icon = el.dataset.icon;
         await saveCategories();
-        const fb = fbClient();
-        if (fb) cloudRun(() => fb.upsertCategory(c));
+        const api = rtdbApi();
+        if (api && state.settings.vaultId) rtdbRun(() => api.upsertCategory(state.settings.vaultId, c));
         closeAllModals();
         render();
         toast('Category icon updated', 'ok');
@@ -3827,8 +3856,8 @@ document.addEventListener('click', async e => {
       if (name && name.trim()) {
         c.name = name.trim();
         await saveCategories();
-        const fb = fbClient();
-        if (fb && c.custom) cloudRun(() => fb.upsertCategory(c));
+        const api = rtdbApi();
+        if (api && c.custom && state.settings.vaultId) rtdbRun(() => api.upsertCategory(state.settings.vaultId, c));
         render(); toast('Category renamed', 'ok');
       }
       break;
@@ -3843,8 +3872,8 @@ document.addEventListener('click', async e => {
       for (const d of state.docs) {
         if (d.categoryId === id) { d.categoryId = 'other'; await saveDoc(d); }
       }
-      const fb = fbClient();
-      if (fb) cloudRun(() => fb.removeCategory(id));
+      const api = rtdbApi();
+      if (api && state.settings.vaultId) rtdbRun(() => api.removeCategory(state.settings.vaultId, id));
       if (state.categoryRoute === id) state.categoryRoute = 'root';
       if (state.filters.cat === id) state.filters.cat = 'all';
       render(); toast('Category deleted', 'ok');
@@ -3856,10 +3885,10 @@ document.addEventListener('click', async e => {
       const ok = await confirmModal('Empty trash?', 'Every document in Trash will be permanently deleted.', true);
       if (!ok) break;
       const trashed = trashedDocs();
-      const fb = fbClient();
+      const api = rtdbApi();
       for (const d of trashed) {
         await dbDel('docs', d.id); await dbDel('blobs', d.id);
-        if (fb) cloudRun(() => fb.removeDoc(d.id));
+        if (api && state.settings.vaultId) rtdbRun(() => api.removeDoc(state.settings.vaultId, d.id));
       }
       state.docs = state.docs.filter(d => !d.deletedAt);
       render(); toast('Trash emptied', 'ok');
@@ -3874,39 +3903,33 @@ document.addEventListener('click', async e => {
       const ok = await confirmModal('Revoke link?', 'Anyone attempting to open this link will immediately lose access.', true);
       if (!ok) break;
       s.revoked = true; await saveShares();
-      const fb = fbClient();
-      if (fb) cloudRun(() => fb.upsertShare(s));
+      const api = rtdbApi();
+      if (api && state.settings.vaultId) rtdbRun(() => api.upsertShare(state.settings.vaultId, s));
       render(); toast('Link revoked', 'ok');
       break;
     }
     case 'delete-share': {
       state.shares = state.shares.filter(x => x.id !== id);
       await saveShares();
-      const fb = fbClient();
-      if (fb) cloudRun(() => fb.removeShare(id));
+      const api = rtdbApi();
+      if (api && state.settings.vaultId) rtdbRun(() => api.removeShare(state.settings.vaultId, id));
       render(); toast('Share removed', 'ok');
       break;
     }
-    case 'cloud-auth': {
-      const api = window.VimalFirebase;
-      if (api && api.getUser && api.getUser()) navigate('settings');
-      else if (api && api.signIn) {
-        try { await api.signIn(); toast('Signed in with Google', 'ok'); }
-        catch (err) { toast(err && err.code === 'auth/popup-closed-by-user' ? 'Sign-in cancelled' : 'Sign-in failed', 'err'); }
+    case 'rtdb-open': navigate('settings'); break;
+    case 'rtdb-sync': await runRtdbSync(true); break;
+    case 'rtdb-copy-key': await copyText(ensureVaultId()); break;
+    case 'rtdb-link-key': {
+      const next = await promptModal('Enter Vault Sync Key', state.settings.vaultId || '', '24-64 character sync key');
+      if (next && next.trim()) {
+        const cleaned = next.trim();
+        const api = rtdbApi();
+        const ok = api && api.isValidVaultId ? api.isValidVaultId(cleaned) : /^[a-zA-Z0-9_-]{24,64}$/.test(cleaned);
+        if (!ok) return toast('Key must be 24–64 letters, numbers, - or _', 'err');
+        state.settings.vaultId = cleaned;
+        await kvSet('settings', state.settings);
+        await runRtdbSync(true);
       }
-      break;
-    }
-    case 'fb-signin': {
-      const api = window.VimalFirebase;
-      if (!api) return toast('Firebase still initializing…', 'err');
-      try { await api.signIn(); toast('Signed in with Google', 'ok'); }
-      catch (err) { toast(err && err.code === 'auth/popup-closed-by-user' ? 'Sign-in cancelled' : 'Sign-in failed', 'err'); }
-      break;
-    }
-    case 'fb-sync': await runCloudSync(true); break;
-    case 'fb-signout': {
-      const api = window.VimalFirebase;
-      if (api) { await api.signOut(); _syncedUid = null; state.cloudSyncAt = 0; toast('Signed out', 'ok'); render(); }
       break;
     }
     case 'copy-text': await copyText(el.dataset.text); break;
@@ -4099,31 +4122,31 @@ $('#lockSkip').addEventListener('click', async () => {
   const shareToken = new URLSearchParams(location.hash.replace(/^#/, '')).get('share');
   if (shareToken) { await renderSharePage(shareToken); return; }
 
+  ensureVaultId();
   updateCloudBtn();
 
-  window.addEventListener('vimal:firebase-ready', updateCloudBtn);
-  window.addEventListener('vimal:auth-changed', e => {
+  window.addEventListener('vimal:rtdb-ready', () => {
     updateCloudBtn();
-    const u = e && e.detail && e.detail.user;
-    if (u && _db && _syncedUid !== u.uid) {
-      _syncedUid = u.uid;
-      runCloudSync(false);
-    } else if (state.authed && state.view === 'settings') {
-      render();
+    if (!_rtdbStarted) {
+      _rtdbStarted = true;
+      runRtdbSync(false);
     }
+  });
+  window.addEventListener('vimal:rtdb-status', () => {
+    updateCloudBtn();
+    if (state.authed && state.view === 'settings') render();
   });
 
   if (state.settings.passHash) showLockScreen(false);
   else if (state.settings.skipAuth) enterApp();
   else showLockScreen(true);
 
-  const curFb = fbClient();
-  if (curFb && _syncedUid !== curFb.getUser().uid) {
-    _syncedUid = curFb.getUser().uid;
-    runCloudSync(false);
+  if (rtdbApi() && !_rtdbStarted) {
+    _rtdbStarted = true;
+    runRtdbSync(false);
   }
 })();
 </script>
-<script type="module" src="/src/firebase-vault.ts"></script>
+<script type="module" src="/src/rtdb-vault.ts"></script>
 </body>
 </html>
