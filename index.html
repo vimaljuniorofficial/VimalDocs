@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#f8f9fb" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='17' y='28' width='30' height='22' rx='5' fill='none' stroke='%23ffffff' stroke-width='4'/%3E%3Cpath d='M23 28v-6a9 9 0 0 1 18 0v6' fill='none' stroke='%23ffffff' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='39' r='2.5' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <title>Vimal Docs — Personal Document Locker</title>
+  <title>Vimal Docs</title>
   <meta name="description" content="Private personal document locker with encrypted passcode access, offline IndexedDB vault, previewer, folders, backups, and protected sharing." />
   <meta property="og:title" content="Vimal Docs — Personal Document Locker" />
   <meta property="og:description" content="Private personal document locker with encrypted passcode access, offline IndexedDB vault, previewer, folders, backups, and protected sharing." />
@@ -913,8 +913,9 @@
     .modal p.desc { font-size: 13.5px; color: var(--muted); line-height: 1.5; margin-bottom: 16px; }
     .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
 
-    .modal-backdrop.preview-modal { padding: 0; place-items: stretch; }
+    .modal-backdrop.preview-modal { padding: 0; place-items: stretch; overflow: hidden; }
     .modal-backdrop.preview-modal .modal {
+      width: 100%;
       max-width: none;
       max-height: none;
       height: 100vh;
@@ -924,6 +925,7 @@
       padding: 0;
       display: flex;
       flex-direction: column;
+      overflow: hidden;
     }
     .pv-head {
       height: 56px;
@@ -936,6 +938,7 @@
       gap: 14px;
       background: var(--elev);
     }
+    .pv-head > div:first-child { flex: 1; min-width: 0; }
     .pv-main { flex: 1; display: flex; min-height: 0; }
     .pv-body {
       flex: 1;
@@ -948,7 +951,7 @@
       padding: 20px;
       overflow: hidden;
     }
-    .pv-stage { width: 100%; height: 100%; display: grid; place-items: center; overflow: auto; }
+    .pv-stage { width: 100%; height: 100%; display: grid; place-items: center; overflow: auto; -webkit-overflow-scrolling: touch; }
     .pv-stage iframe { width: 100%; height: 100%; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
     .pv-stage img { max-width: 100%; max-height: 100%; border-radius: 12px; box-shadow: var(--shadow-lg); cursor: zoom-in; transition: transform 0.25s ease; }
     .pv-stage img.zoomed { max-width: none; transform: scale(1.85); cursor: zoom-out; }
@@ -968,6 +971,51 @@
       word-break: break-word;
       overflow: auto;
     }
+    .pdf-viewer {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .pdf-bar {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      background: var(--elev);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      margin-bottom: 8px;
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+    .pdf-pages {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      overflow: auto;
+      -webkit-overflow-scrolling: touch;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 2px 0 12px;
+    }
+    .pdf-pages.zoomed { align-items: flex-start; }
+    .pdf-page-card {
+      width: 100%;
+      max-width: 880px;
+      background: #ffffff;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      flex: none;
+    }
+    .pdf-page-card canvas { display: block; width: 100%; height: auto; }
     .pv-nav {
       position: absolute;
       top: 50%;
@@ -1337,6 +1385,14 @@
       .panel { padding: 15px; }
       .bulkbar { padding: 10px 12px; gap: 6px; }
       .modal { padding: 18px; border-radius: 16px; }
+      .pv-head { height: 52px; padding: 0 10px; gap: 8px; }
+      .pv-head .btn.icon { width: 32px; height: 32px; }
+      .pv-body { padding: 8px 6px; }
+      .pv-nav { top: auto; bottom: 12px; transform: none; width: 36px; height: 36px; opacity: 0.94; }
+      .pv-nav.prev { left: 10px; }
+      .pv-nav.next { right: 10px; }
+      .pv-side.mobile-open { top: 52px; }
+      .pdf-pages { padding-bottom: 54px; }
       #sharePage { padding: 14px; }
       .share-card { padding: 18px; border-radius: 18px; }
     }
@@ -2972,6 +3028,99 @@ function showPreview() {
   loadPreviewContent(doc, el);
 }
 
+let _pdfJsPromise = null;
+function ensurePdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (_pdfJsPromise) return _pdfJsPromise;
+  _pdfJsPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    s.crossOrigin = 'anonymous';
+    const t = setTimeout(() => { _pdfJsPromise = null; reject(new Error('PDF.js timeout')); }, 8000);
+    s.onload = () => {
+      clearTimeout(t);
+      if (window.pdfjsLib) {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        resolve(window.pdfjsLib);
+      } else {
+        _pdfJsPromise = null;
+        reject(new Error('PDF.js missing'));
+      }
+    };
+    s.onerror = () => { clearTimeout(t); _pdfJsPromise = null; reject(new Error('PDF.js failed')); };
+    document.head.appendChild(s);
+  });
+  return _pdfJsPromise;
+}
+
+async function renderPdfInto(stage, blob, url) {
+  try {
+    const pdfjs = await ensurePdfJs();
+    const data = new Uint8Array(await blob.arrayBuffer());
+    const pdf = await pdfjs.getDocument({ data }).promise;
+    const total = pdf.numPages;
+
+    stage.innerHTML = `<div class="pdf-viewer">
+      <div class="pdf-bar">
+        <span class="mono muted" id="pdfMeta">${total} ${total === 1 ? 'page' : 'pages'}</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" class="btn sm" id="pdfZoomOut" aria-label="Zoom out">−</button>
+          <button type="button" class="btn sm mono" id="pdfZoomFit">Fit</button>
+          <button type="button" class="btn sm" id="pdfZoomIn" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+      <div class="pdf-pages" id="pdfPages"></div>
+    </div>`;
+
+    const pagesEl = $('#pdfPages', stage);
+    const fitBtn = $('#pdfZoomFit', stage);
+    if (!pagesEl) return;
+
+    let zoom = 1;
+    const applyZoom = () => {
+      pagesEl.classList.toggle('zoomed', zoom > 1);
+      $$('.pdf-page-card', pagesEl).forEach(card => {
+        if (zoom === 1) {
+          card.style.width = '100%';
+          card.style.maxWidth = '880px';
+        } else {
+          card.style.width = Math.round(zoom * 100) + '%';
+          card.style.maxWidth = 'none';
+        }
+      });
+      if (fitBtn) fitBtn.textContent = zoom === 1 ? 'Fit' : Math.round(zoom * 100) + '%';
+    };
+
+    $('#pdfZoomOut', stage).onclick = () => { zoom = Math.max(0.75, +(zoom - 0.25).toFixed(2)); applyZoom(); };
+    $('#pdfZoomIn', stage).onclick = () => { zoom = Math.min(2.5, +(zoom + 0.25).toFixed(2)); applyZoom(); };
+    fitBtn.onclick = () => { zoom = 1; applyZoom(); };
+
+    const containerW = Math.max(pagesEl.clientWidth - 8, 320);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+
+    for (let p = 1; p <= total; p++) {
+      if (!document.body.contains(pagesEl)) return;
+      const page = await pdf.getPage(p);
+      const baseVp = page.getViewport({ scale: 1 });
+      const targetCssW = Math.min(containerW, 880);
+      const renderScale = (targetCssW / baseVp.width) * dpr;
+      const vp = page.getViewport({ scale: Math.max(renderScale, 1.5) });
+
+      const card = document.createElement('div');
+      card.className = 'pdf-page-card';
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(vp.width);
+      canvas.height = Math.floor(vp.height);
+      card.appendChild(canvas);
+      pagesEl.appendChild(card);
+
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+    }
+  } catch (_) {
+    stage.innerHTML = `<iframe src="${url}#toolbar=1&navpanes=0&view=FitH" title="PDF preview"></iframe>`;
+  }
+}
+
 async function loadPreviewContent(doc, modalEl) {
   const stage = $('#pvStage', modalEl);
   if (!stage) return;
@@ -2987,7 +3136,7 @@ async function loadPreviewContent(doc, modalEl) {
   } else if (ext === 'pdf') {
     const url = URL.createObjectURL(blob);
     modalEl._urls.push(url);
-    stage.innerHTML = `<iframe src="${url}#toolbar=1&navpanes=0&view=FitH" title="PDF preview"></iframe>`;
+    await renderPdfInto(stage, blob, url);
   } else if (ext === 'txt') {
     const text = await blob.text();
     stage.innerHTML = `<pre>${esc(text.slice(0, 400000))}</pre>`;
@@ -3125,7 +3274,7 @@ async function displaySharedDoc(share, doc, wrap) {
 
   let previewHtml = `<div style="padding:36px 0;text-align:center">${sheetVisual(doc.ext)}<div style="margin-top:14px;font-weight:600;font-size:14px">Preview unavailable</div></div>`;
   if (blob && ['jpg', 'jpeg', 'png', 'webp'].includes(ext)) previewHtml = `<img src="${url}" style="max-width:100%;max-height:65vh;border-radius:12px">`;
-  else if (blob && ext === 'pdf') previewHtml = `<iframe src="${url}" style="width:100%;height:65vh;border:1px solid var(--line);border-radius:12px;background:#fff"></iframe>`;
+  else if (blob && ext === 'pdf') previewHtml = `<div id="sharePdfStage" style="height:68vh;min-height:360px;text-align:left"><div class="spinner" style="margin:40px auto"></div></div>`;
   else if (blob && ext === 'txt') previewHtml = `<pre style="text-align:left;max-height:60vh;overflow:auto;padding:18px;border-radius:12px;border:1px solid var(--line);background:var(--soft-2);font-family:var(--font-mono);font-size:12.5px">${esc((await blob.text()).slice(0, 200000))}</pre>`;
 
   wrap.innerHTML = `<div class="share-card">
@@ -3144,6 +3293,11 @@ async function displaySharedDoc(share, doc, wrap) {
       Shared from a private Vimal Docs vault · ${share.expiresAt ? 'Expires ' + fmtDateTime(share.expiresAt) : 'No expiration'}
     </div>
   </div>`;
+
+  if (blob && ext === 'pdf') {
+    const spStage = $('#sharePdfStage', wrap);
+    if (spStage) await renderPdfInto(spStage, blob, url);
+  }
 }
 
 /* ============================================================
