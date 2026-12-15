@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#f8f9fb" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='17' y='28' width='30' height='22' rx='5' fill='none' stroke='%23ffffff' stroke-width='4'/%3E%3Cpath d='M23 28v-6a9 9 0 0 1 18 0v6' fill='none' stroke='%23ffffff' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='39' r='2.5' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <title>Vimal Docs</title>
+  <title>Vimal Docs — Personal Document Locker</title>
   <meta name="description" content="Private personal document locker with encrypted passcode access, offline IndexedDB vault, previewer, folders, backups, and protected sharing." />
   <meta property="og:title" content="Vimal Docs — Personal Document Locker" />
   <meta property="og:description" content="Private personal document locker with encrypted passcode access, offline IndexedDB vault, previewer, folders, backups, and protected sharing." />
@@ -1518,6 +1518,7 @@ const state = {
   settings: { theme: 'light', timeout: 15, limitGB: 0, autoBackup: false, passHash: null, passSalt: null, skipAuth: false },
   view: 'dashboard',
   folderRoute: 'root', // 'root' | 'unfiled' | folderId
+  categoryRoute: 'root', // 'root' | categoryId
   query: '',
   filters: { type: 'all', cat: 'all', sort: 'date-desc' },
   selection: new Set(),
@@ -1592,6 +1593,9 @@ function currentBaseList() {
   if (state.view === 'folders') {
     if (state.folderRoute === 'unfiled') return act.filter(d => !d.folderId);
     if (state.folderRoute !== 'root') return act.filter(d => d.folderId === state.folderRoute);
+  }
+  if (state.view === 'categories' && state.categoryRoute !== 'root') {
+    return act.filter(d => d.categoryId === state.categoryRoute);
   }
   return act;
 }
@@ -1896,12 +1900,25 @@ function emptyState() {
     return `<div class="empty"><div class="empty-ic">${icon('search')}</div><h3>No matching documents</h3>
       <p>Nothing matched “${esc(state.query)}”. Adjust your search query or filters.</p></div>`;
   }
+  if (state.view === 'categories' && state.categoryRoute !== 'root') {
+    return `<div class="empty"><div class="empty-ic">${icon('tag')}</div><h3>No documents in ${esc(catName(state.categoryRoute))}</h3>
+      <p>Upload files here or assign existing documents to this category from the bulk bar or preview panel.</p>
+      <button type="button" class="btn primary" data-action="upload">${icon('upload')} Upload to category</button></div>`;
+  }
+  if (state.filters.cat !== 'all' || state.filters.type !== 'all') {
+    return `<div class="empty"><div class="empty-ic">${icon('search')}</div><h3>No matching documents</h3>
+      <p>No documents match the active category or format filters.</p>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        <button type="button" class="btn primary" data-action="upload">${icon('upload')} Upload here</button>
+        <button type="button" class="btn" data-action="reset-filters">Reset filters</button>
+      </div></div>`;
+  }
   return `<div class="empty"><div class="empty-ic">${icon('upload')}</div><h3>Your locker is ready</h3>
     <p>Drop files anywhere on this window or upload PDFs, Office files, images, text, or ZIP archives.</p>
     <button type="button" class="btn primary" data-action="upload">${icon('upload')} Upload documents</button></div>`;
 }
 
-function toolbar() {
+function toolbar(hideCat = false) {
   const cats = state.categories.map(c =>
     `<option value="${c.id}" ${state.filters.cat === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
   const types = ALLOWED_EXT.map(t => `<option value="${t}" ${state.filters.type === t ? 'selected' : ''}>${t.toUpperCase()}</option>`).join('');
@@ -1914,7 +1931,7 @@ function toolbar() {
   <div class="toolbar">
     <div class="search-box">${icon('search')}<input id="search" type="text" placeholder="Search by file name, tag, or note…" value="${esc(state.query)}"></div>
     <select id="fType" aria-label="Format filter"><option value="all">All formats</option>${types}</select>
-    <select id="fCat" aria-label="Category filter"><option value="all">All categories</option>${cats}</select>
+    ${hideCat ? '' : `<select id="fCat" aria-label="Category filter"><option value="all">All categories</option>${cats}</select>`}
     <select id="fSort" aria-label="Sort">${sorts}</select>
     <div class="seg-toggle">
       <button type="button" data-action="set-layout" data-layout="grid" class="${state.layout === 'grid' ? 'active' : ''}" title="Grid view">${icon('grid')}</button>
@@ -1931,6 +1948,7 @@ function bulkBar() {
     <span class="grow"></span>
     <button type="button" class="btn sm" data-action="bulk-download">${icon('download')} Download ZIP</button>
     <button type="button" class="btn sm" data-action="bulk-move">${icon('move')} Move</button>
+    <button type="button" class="btn sm" data-action="bulk-category">${icon('tag')} Category</button>
     <button type="button" class="btn sm" data-action="bulk-fav">${icon('star')} Favourite</button>
     <button type="button" class="btn sm danger" data-action="bulk-delete">${icon('trash')} Trash</button>
     <button type="button" class="btn sm ghost" data-action="bulk-clear">Clear</button>
@@ -1981,7 +1999,10 @@ function navigate(view) {
   state.view = view;
   state.selection.clear();
   state.query = '';
+  state.filters.cat = 'all';
+  state.filters.type = 'all';
   if (view !== 'folders') state.folderRoute = 'root';
+  state.categoryRoute = 'root';
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -2212,12 +2233,36 @@ function viewFolders() {
 }
 
 function viewCategories() {
+  if (state.categoryRoute !== 'root') {
+    const c = state.categories.find(x => x.id === state.categoryRoute);
+    if (!c) { state.categoryRoute = 'root'; return viewCategories(); }
+    return `
+    <div class="page-head">
+      <div>
+        <button type="button" class="link-btn" data-action="cat-back" style="padding-left:0;margin-bottom:6px;color:var(--muted)">${icon('back')} All categories</button>
+        <h1>${esc(c.name)}</h1>
+        <p class="sub mono" id="countLine"></p>
+      </div>
+      <div class="head-actions">
+        ${c.custom ? `<button type="button" class="btn" data-action="rename-category" data-id="${c.id}">${icon('edit')} Rename</button>` : ''}
+        <button type="button" class="btn primary" data-action="upload">${icon('upload')} Upload here</button>
+      </div>
+    </div>
+    ${toolbar(true)}<div id="bulkBar"></div><div id="docList"></div>`;
+  }
+
   const act = activeDocs();
   const cards = state.categories.map(c => {
     const cDocs = act.filter(d => d.categoryId === c.id);
     const sz = cDocs.reduce((a, d) => a + d.size, 0);
     return `<div class="folder-card" data-action="open-category" data-id="${c.id}">
-      <div class="folder-ic" style="background:var(--soft)">${icon(c.icon || 'file')}</div>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start">
+        <div class="folder-ic" style="background:var(--soft)">${icon(c.icon || 'tag')}</div>
+        ${c.custom ? `<div style="display:flex;gap:4px">
+          <button type="button" class="btn sm icon ghost" data-action="rename-category" data-id="${c.id}" title="Rename">${icon('edit')}</button>
+          <button type="button" class="btn sm icon ghost" data-action="delete-category" data-id="${c.id}" title="Delete">${icon('trash')}</button>
+        </div>` : ''}
+      </div>
       <div style="font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.name)}</div>
       <div class="mono muted" style="font-size:11.5px;margin-top:4px">${cDocs.length} ${cDocs.length === 1 ? 'file' : 'files'} · ${fmtBytes(sz)}</div>
     </div>`;
@@ -2227,7 +2272,10 @@ function viewCategories() {
     <div><h1>Categories</h1><p class="sub">Browse documents grouped by archival classification.</p></div>
     <button type="button" class="btn primary" data-action="new-category">${icon('tag')} New category</button>
   </div>
-  <div class="grid">${cards}</div>`;
+  <div class="grid">
+    ${cards}
+    <button type="button" class="folder-new" data-action="new-category">${icon('plus')}<span>Create category</span></button>
+  </div>`;
 }
 
 function viewShared() {
@@ -2390,8 +2438,16 @@ async function makeThumb(blob, ext) {
     return url;
   } catch (_) { return null; }
 }
-function guessCategory(ext) {
+function guessCategory(ext, name = '') {
   const e = ext.toLowerCase();
+  const n = (name || '').toLowerCase();
+  if (/(passport|aadhar|aadhaar|pan[ _-]?card|driving|licen[cs]e|voter|identity|national[ _-]?id|ssn|visa)/.test(n)) return 'identity';
+  if (/(bank|statement|passbook|ifsc|cheque|checkbook|account[ _-]?summary)/.test(n)) return 'bank';
+  if (/(certif|diploma|degree|award|completion|merit)/.test(n)) return 'certificates';
+  if (/(marksheet|transcript|school|college|university|syllabus|exam|homework|assignment|study)/.test(n)) return 'education';
+  if (/(tax|invoice|receipt|bill|gst|itr|financ|budget|ledger|expense)/.test(n)) return 'financial';
+  if (/(resume|cv|offer[ _-]?letter|salary|payslip|pay[ _-]?stub|employ|experience|joining|relieving)/.test(n)) return 'employment';
+  if (/(medical|health|prescription|lab[ _-]?report|hospital|doctor|clinic|vaccine|diagnosis)/.test(n)) return 'medical';
   if (['jpg', 'jpeg', 'png', 'webp'].includes(e)) return 'photos';
   if (['pdf', 'doc', 'docx', 'txt'].includes(e)) return 'personal';
   if (['xls', 'xlsx'].includes(e)) return 'financial';
@@ -2539,6 +2595,31 @@ async function doMove(ids, folderId) {
   toast('Moved', 'ok');
 }
 
+function setCategoryModal(ids) {
+  if (!ids.length) return;
+  const opts = state.categories.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
+  openModal(`
+    <h3>Set category for ${ids.length} ${ids.length === 1 ? 'document' : 'documents'}</h3>
+    <p class="desc">Choose a category to assign.</p>
+    <select id="mvCat">${opts}</select>
+    <div class="modal-actions">
+      <button type="button" class="btn" data-action="modal-no">Cancel</button>
+      <button type="button" class="btn primary" data-action="do-category" data-ids="${ids.join(',')}">Apply category</button>
+    </div>`);
+}
+async function doSetCategory(ids, categoryId) {
+  if (!categoryId) return;
+  for (const id of ids) {
+    const d = state.docs.find(x => x.id === id);
+    if (d) { d.categoryId = categoryId; await saveDoc(d); }
+  }
+  state.selection.clear();
+  logActivity('category', `Assigned ${ids.length} document(s) to ${catName(categoryId)}`);
+  closeAllModals();
+  render();
+  toast('Category updated', 'ok');
+}
+
 let uploadPanelEl = null;
 function uploadPanel() {
   if (uploadPanelEl && document.body.contains(uploadPanelEl)) return uploadPanelEl;
@@ -2581,10 +2662,13 @@ async function handleFiles(fileList) {
       const blob = file.slice(0, file.size, file.type || MIME[ext] || 'application/octet-stream');
       const thumb = await makeThumb(blob, ext);
       setProg(70, 'Saving');
+      const activeCat = (state.view === 'categories' && state.categoryRoute !== 'root')
+        ? state.categoryRoute
+        : (state.filters.cat !== 'all' ? state.filters.cat : null);
       const doc = {
         id: uid(), name: file.name, size: file.size,
         type: blob.type || MIME[ext] || 'application/octet-stream',
-        ext: ext.toUpperCase(), categoryId: guessCategory(ext),
+        ext: ext.toUpperCase(), categoryId: activeCat || guessCategory(ext, file.name),
         folderId: state.view === 'folders' && state.folderRoute !== 'root' && state.folderRoute !== 'unfiled' ? state.folderRoute : null,
         favorite: false, tags: [], description: '',
         createdAt: Date.now(), openedAt: 0, deletedAt: null, thumb
@@ -3064,7 +3148,7 @@ document.addEventListener('click', async e => {
 
   const action = el.dataset.action;
   const id = el.dataset.id;
-  if (['select', 'fav', 'share', 'download', 'rename-folder', 'delete-folder'].includes(action)) e.stopPropagation();
+  if (['select', 'fav', 'share', 'download', 'rename-folder', 'delete-folder', 'rename-category', 'delete-category'].includes(action)) e.stopPropagation();
 
   switch (action) {
     case 'upload': $('#fileInput').click(); break;
@@ -3097,8 +3181,10 @@ document.addEventListener('click', async e => {
     case 'pv-prev': if (state.previewIndex > 0) { state.previewIndex--; showPreview(); } break;
     case 'pv-next': if (state.previewIndex < state.previewList.length - 1) { state.previewIndex++; showPreview(); } break;
     case 'set-layout': state.layout = el.dataset.layout; render(); break;
+    case 'reset-filters': state.filters.cat = 'all'; state.filters.type = 'all'; state.query = ''; render(); break;
     case 'bulk-download': await downloadMany([...state.selection]); break;
     case 'bulk-move': moveDocModal([...state.selection]); break;
+    case 'bulk-category': setCategoryModal([...state.selection]); break;
     case 'bulk-delete': await softDelete([...state.selection]); break;
     case 'bulk-fav':
       for (const i of state.selection) { const d = state.docs.find(x => x.id === i); if (d) { d.favorite = true; await saveDoc(d); } }
@@ -3141,12 +3227,35 @@ document.addEventListener('click', async e => {
     case 'new-category': {
       const name = await promptModal('New category', '', 'e.g. Travel & Visas');
       if (name && name.trim()) {
-        state.categories.push({ id: 'cat-' + uid(), name: name.trim(), icon: 'folder', custom: true });
+        state.categories.push({ id: 'cat-' + uid(), name: name.trim(), icon: 'tag', custom: true });
         await saveCategories(); render(); toast('Category created', 'ok');
       }
       break;
     }
-    case 'open-category': state.filters.cat = id; state.view = 'documents'; state.selection.clear(); render(); break;
+    case 'open-category': state.categoryRoute = id; state.filters.cat = 'all'; state.selection.clear(); render(); break;
+    case 'cat-back': state.categoryRoute = 'root'; state.selection.clear(); render(); break;
+    case 'rename-category': {
+      const c = state.categories.find(x => x.id === id);
+      if (!c) break;
+      const name = await promptModal('Rename category', c.name, 'Category name');
+      if (name && name.trim()) { c.name = name.trim(); await saveCategories(); render(); toast('Category renamed', 'ok'); }
+      break;
+    }
+    case 'delete-category': {
+      const c = state.categories.find(x => x.id === id);
+      if (!c || !c.custom) break;
+      const ok = await confirmModal(`Delete category “${c.name}”?`, 'Documents in this category will be moved to Other Documents.', true);
+      if (!ok) break;
+      state.categories = state.categories.filter(x => x.id !== id);
+      await saveCategories();
+      for (const d of state.docs) {
+        if (d.categoryId === id) { d.categoryId = 'other'; await saveDoc(d); }
+      }
+      if (state.categoryRoute === id) state.categoryRoute = 'root';
+      if (state.filters.cat === id) state.filters.cat = 'all';
+      render(); toast('Category deleted', 'ok');
+      break;
+    }
     case 'restore': await restoreDoc(id); break;
     case 'purge': await purgeDoc(id); break;
     case 'empty-trash': {
@@ -3232,6 +3341,7 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'do-move': await doMove(el.dataset.ids.split(','), $('#mvFolder').value); break;
+    case 'do-category': await doSetCategory(el.dataset.ids.split(','), $('#mvCat').value); break;
     case 'close-modal': closeModal(el.closest('.modal-backdrop')); break;
   }
 });
@@ -3341,7 +3451,8 @@ $('#lockSkip').addEventListener('click', async () => {
 
   state.docs = await dbAll('docs');
   state.folders = await kvGet('folders', []);
-  state.categories = await kvGet('categories', DEFAULT_CATEGORIES);
+  const loadedCats = await kvGet('categories', DEFAULT_CATEGORIES);
+  state.categories = Array.isArray(loadedCats) && loadedCats.length ? loadedCats : DEFAULT_CATEGORIES.slice();
   state.shares = await kvGet('shares', []);
   state.activity = await kvGet('activity', []);
   const saved = await kvGet('settings', null);
