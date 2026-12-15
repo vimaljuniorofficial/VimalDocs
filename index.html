@@ -4147,6 +4147,478 @@ $('#lockSkip').addEventListener('click', async () => {
   }
 })();
 </script>
-<script type="module" src="/src/rtdb-vault.ts"></script>
+<script type="module">
+import { initializeApp, getApps, getApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
+import {
+  getDatabase,
+  ref,
+  get,
+  set,
+  remove,
+  onValue,
+  serverTimestamp,
+} from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-database.js';
+
+const DATABASE_URL =
+  'https://vimaldocs-88b6c-default-rtdb.asia-southeast1.firebasedatabase.app/';
+
+const app = getApps().length ? getApp() : initializeApp({ databaseURL: DATABASE_URL });
+const rtdb = getDatabase(app);
+
+const VALID_VAULT_ID_RE = /^[a-zA-Z0-9_-]{24,64}$/;
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function isValidVaultId(id) {
+  return typeof id === 'string' && VALID_VAULT_ID_RE.test(id);
+}
+
+function generateVaultId() {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const bytes = new Uint8Array(32);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => chars[b % chars.length]).join('');
+}
+
+const sanitizeId = (val, fallback = 'item') => {
+  const cleaned = String(val || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  return cleaned && VALID_ID_RE.test(cleaned) ? cleaned : fallback;
+};
+
+const clampStr = (val, max, fallback = '') => {
+  const s = typeof val === 'string' ? val : String(val ?? fallback);
+  return s.slice(0, max);
+};
+
+const nonNegNum = (val, fallback = 0, max = Number.MAX_SAFE_INTEGER) => {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(n, max);
+};
+
+let connected = false;
+let lastError = null;
+let activeUnsub = null;
+
+onValue(ref(rtdb, '.info/connected'), (snap) => {
+  connected = snap.val() === true;
+  window.dispatchEvent(
+    new CustomEvent('vimal:rtdb-status', { detail: { connected, error: lastError } })
+  );
+});
+
+function formatError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.toLowerCase().includes('permission_denied') || msg.toLowerCase().includes('permission denied')) {
+    return 'Permission denied — apply database.rules.json in Firebase Realtime Database Rules.';
+  }
+  return msg;
+}
+
+function serializeFolder(f) {
+  const id = sanitizeId(f.id);
+  return {
+    id,
+    name: clampStr(String(f.name || 'Untitled Folder').trim() || 'Untitled Folder', 120),
+    createdAt: nonNegNum(f.createdAt, Date.now()),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function serializeCategory(c) {
+  const id = sanitizeId(c.id);
+  return {
+    id,
+    name: clampStr(String(c.name || 'Category').trim() || 'Category', 80),
+    icon: sanitizeId(c.icon || 'tag', 'tag').slice(0, 40),
+    custom: !!c.custom,
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function serializeDoc(d, validFolderIds) {
+  const id = sanitizeId(d.id);
+  let folderId = d.folderId ? sanitizeId(d.folderId, '') : '';
+  if (folderId && validFolderIds && !validFolderIds.has(folderId)) {
+    folderId = '';
+  }
+  const tags = (Array.isArray(d.tags) ? d.tags : [])
+    .map((t) => clampStr(String(t).trim(), 40))
+    .filter(Boolean)
+    .slice(0, 20);
+  const rawExt = String(d.ext || 'FILE').replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'FILE';
+  return {
+    id,
+    name: clampStr(String(d.name || 'document').trim() || 'document', 240),
+    ext: rawExt,
+    type: clampStr(d.type || '', 150),
+    size: nonNegNum(d.size, 0, 209715200),
+    categoryId: sanitizeId(d.categoryId || 'personal', 'personal'),
+    folderId,
+    favorite: !!d.favorite,
+    tags,
+    description: clampStr(d.description || '', 2000),
+    createdAt: nonNegNum(d.createdAt, Date.now()),
+    openedAt: nonNegNum(d.openedAt || 0, 0),
+    deletedAt: nonNegNum(d.deletedAt || 0, 0),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function serializeShare(s) {
+  const id = sanitizeId(s.id);
+  const token = sanitizeId(s.token, id);
+  return {
+    id,
+    token,
+    docId: sanitizeId(s.docId),
+    allowDownload: !!s.allowDownload,
+    revoked: !!s.revoked,
+    views: nonNegNum(s.views || 0, 0),
+    expiresAt: nonNegNum(s.expiresAt || 0, 0),
+    createdAt: nonNegNum(s.createdAt, Date.now()),
+    lastAccess: nonNegNum(s.lastAccess || 0, 0),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+async function saveMeta(vaultId, settings) {
+  if (!isValidVaultId(vaultId)) return;
+  try {
+    await set(ref(rtdb, `vaults/${vaultId}/meta`), {
+      theme: settings.theme === 'dark' ? 'dark' : 'light',
+      timeout: nonNegNum(settings.timeout, 15, 1440),
+      limitGB: nonNegNum(settings.limitGB, 0, 1000),
+      updatedAt: serverTimestamp(),
+    });
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function upsertFolder(vaultId, folder) {
+  if (!isValidVaultId(vaultId)) return;
+  const payload = serializeFolder(folder);
+  try {
+    await set(ref(rtdb, `vaults/${vaultId}/folders/${payload.id}`), payload);
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function removeFolder(vaultId, folderId) {
+  if (!isValidVaultId(vaultId)) return;
+  const id = sanitizeId(folderId);
+  try {
+    await remove(ref(rtdb, `vaults/${vaultId}/folders/${id}`));
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function upsertCategory(vaultId, cat) {
+  if (!isValidVaultId(vaultId) || !cat.custom) return;
+  const payload = serializeCategory(cat);
+  try {
+    await set(ref(rtdb, `vaults/${vaultId}/categories/${payload.id}`), payload);
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function removeCategory(vaultId, categoryId) {
+  if (!isValidVaultId(vaultId)) return;
+  const id = sanitizeId(categoryId);
+  try {
+    await remove(ref(rtdb, `vaults/${vaultId}/categories/${id}`));
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function upsertDoc(vaultId, docItem, validFolderIds) {
+  if (!isValidVaultId(vaultId)) return;
+  const payload = serializeDoc(docItem, validFolderIds);
+  try {
+    await set(ref(rtdb, `vaults/${vaultId}/documents/${payload.id}`), payload);
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function removeDoc(vaultId, docId) {
+  if (!isValidVaultId(vaultId)) return;
+  const id = sanitizeId(docId);
+  try {
+    await remove(ref(rtdb, `vaults/${vaultId}/documents/${id}`));
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function upsertShare(vaultId, share) {
+  if (!isValidVaultId(vaultId)) return;
+  const payload = serializeShare(share);
+  if (payload.id.length < 8 || payload.token.length < 8) return;
+  try {
+    await set(ref(rtdb, `vaults/${vaultId}/shares/${payload.id}`), payload);
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+async function removeShare(vaultId, shareId) {
+  if (!isValidVaultId(vaultId)) return;
+  const id = sanitizeId(shareId);
+  try {
+    await remove(ref(rtdb, `vaults/${vaultId}/shares/${id}`));
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+}
+
+function mergeRemoteIntoLocal(remoteRaw, local) {
+  const remote = remoteRaw || {};
+  const rFolders = remote.folders || {};
+  const rCats = remote.categories || {};
+  const rDocs = remote.documents || {};
+  const rShares = remote.shares || {};
+  const rMeta = remote.meta || null;
+
+  const folderMap = new Map();
+  for (const [fid, f] of Object.entries(rFolders)) {
+    if (!f || typeof f !== 'object') continue;
+    folderMap.set(fid, {
+      id: String(f.id || fid),
+      name: String(f.name || 'Folder'),
+      createdAt: Number(f.createdAt) || Date.now(),
+    });
+  }
+  const missingFolders = [];
+  for (const lf of local.folders) {
+    if (!folderMap.has(lf.id)) {
+      folderMap.set(lf.id, lf);
+      missingFolders.push(lf);
+    }
+  }
+  const folders = Array.from(folderMap.values());
+  const validFolderIds = new Set(folders.map((f) => f.id));
+
+  const customCatMap = new Map();
+  for (const [cid, c] of Object.entries(rCats)) {
+    if (!c || typeof c !== 'object') continue;
+    customCatMap.set(cid, {
+      id: String(c.id || cid),
+      name: String(c.name || 'Category'),
+      icon: String(c.icon || 'tag'),
+      custom: true,
+    });
+  }
+  const missingCats = [];
+  for (const lc of local.categories) {
+    if (lc.custom && !customCatMap.has(lc.id)) {
+      customCatMap.set(lc.id, lc);
+      missingCats.push(lc);
+    }
+  }
+  const categories = [...local.categories.filter((c) => !c.custom), ...Array.from(customCatMap.values())];
+
+  const localDocMap = new Map(local.docs.map((d) => [d.id, d]));
+  const docMap = new Map();
+  for (const [did, d] of Object.entries(rDocs)) {
+    if (!d || typeof d !== 'object') continue;
+    const loc = localDocMap.get(did);
+    docMap.set(did, {
+      id: String(d.id || did),
+      name: String(d.name || loc?.name || 'Document'),
+      ext: String(d.ext || loc?.ext || 'FILE'),
+      type: String(d.type || loc?.type || ''),
+      size: Number(d.size) || loc?.size || 0,
+      categoryId: String(d.categoryId || loc?.categoryId || 'personal'),
+      folderId: d.folderId ? String(d.folderId) : null,
+      favorite: typeof d.favorite === 'boolean' ? d.favorite : !!loc?.favorite,
+      tags: Array.isArray(d.tags) ? d.tags.map(String) : loc?.tags || [],
+      description: typeof d.description === 'string' ? d.description : loc?.description || '',
+      createdAt: Number(d.createdAt) || loc?.createdAt || Date.now(),
+      openedAt: Number(d.openedAt) || loc?.openedAt || 0,
+      deletedAt: Number(d.deletedAt) ? Number(d.deletedAt) : null,
+      thumb: loc ? loc.thumb : null,
+      cloudOnly: !loc || !!loc.cloudOnly,
+    });
+  }
+  const missingDocs = [];
+  for (const ld of local.docs) {
+    if (!docMap.has(ld.id)) {
+      const normalized = {
+        ...ld,
+        folderId: ld.folderId && validFolderIds.has(ld.folderId) ? ld.folderId : null,
+      };
+      docMap.set(ld.id, normalized);
+      missingDocs.push(normalized);
+    }
+  }
+  const docs = Array.from(docMap.values());
+  const validDocIds = new Set(docs.map((d) => d.id));
+
+  const shareMap = new Map();
+  for (const [sid, s] of Object.entries(rShares)) {
+    if (!s || typeof s !== 'object') continue;
+    const loc = local.shares.find((x) => x.id === sid);
+    shareMap.set(sid, {
+      id: String(s.id || sid),
+      token: String(s.token || sid),
+      docId: String(s.docId || ''),
+      createdAt: Number(s.createdAt) || Date.now(),
+      expiresAt: Number(s.expiresAt) ? Number(s.expiresAt) : null,
+      allowDownload: !!s.allowDownload,
+      revoked: !!s.revoked,
+      views: Number(s.views) || 0,
+      lastAccess: Number(s.lastAccess) ? Number(s.lastAccess) : null,
+      passwordHash: loc?.passwordHash ?? null,
+      passwordSalt: loc?.passwordSalt ?? null,
+    });
+  }
+  const missingShares = [];
+  for (const ls of local.shares) {
+    if (!shareMap.has(ls.id) && validDocIds.has(ls.docId)) {
+      shareMap.set(ls.id, ls);
+      missingShares.push(ls);
+    }
+  }
+  const shares = Array.from(shareMap.values());
+
+  return {
+    meta: rMeta
+      ? {
+          theme: rMeta.theme === 'dark' ? 'dark' : 'light',
+          timeout: typeof rMeta.timeout === 'number' ? rMeta.timeout : local.settings.timeout,
+          limitGB: typeof rMeta.limitGB === 'number' ? rMeta.limitGB : local.settings.limitGB,
+        }
+      : null,
+    folders,
+    categories,
+    docs,
+    shares,
+    missingFolders,
+    missingCats,
+    missingDocs,
+    missingShares,
+    validFolderIds,
+  };
+}
+
+async function syncVault(vaultId, local) {
+  if (!isValidVaultId(vaultId)) throw new Error('Invalid Vault Sync ID');
+  let snap;
+  try {
+    snap = await get(ref(rtdb, `vaults/${vaultId}`));
+    lastError = null;
+  } catch (err) {
+    lastError = formatError(err);
+    throw new Error(lastError);
+  }
+
+  const merged = mergeRemoteIntoLocal(snap.exists() ? snap.val() : null, local);
+
+  if (!merged.meta) await saveMeta(vaultId, local.settings);
+  for (const f of merged.missingFolders) await upsertFolder(vaultId, f);
+  for (const c of merged.missingCats) await upsertCategory(vaultId, c);
+  for (const d of merged.missingDocs) await upsertDoc(vaultId, d, merged.validFolderIds);
+  for (const s of merged.missingShares) await upsertShare(vaultId, s);
+
+  return {
+    meta: merged.meta,
+    folders: merged.folders,
+    categories: merged.categories,
+    docs: merged.docs,
+    shares: merged.shares,
+    syncedAt: Date.now(),
+  };
+}
+
+function subscribeVault(vaultId, getSnapshot, onMerged) {
+  if (activeUnsub) {
+    activeUnsub();
+    activeUnsub = null;
+  }
+  if (!isValidVaultId(vaultId)) return;
+
+  activeUnsub = onValue(
+    ref(rtdb, `vaults/${vaultId}`),
+    (snap) => {
+      lastError = null;
+      if (!snap.exists()) return;
+      const local = getSnapshot();
+      const merged = mergeRemoteIntoLocal(snap.val(), {
+        ...local,
+        folders: [],
+        categories: local.categories.filter((c) => !c.custom),
+        docs: [],
+        shares: [],
+      });
+      const localDocMap = new Map(local.docs.map((d) => [d.id, d]));
+      const localShareMap = new Map(local.shares.map((s) => [s.id, s]));
+      merged.docs = merged.docs.map((d) => {
+        const loc = localDocMap.get(d.id);
+        return loc ? { ...d, thumb: loc.thumb, cloudOnly: !!loc.cloudOnly } : d;
+      });
+      merged.shares = merged.shares.map((s) => {
+        const loc = localShareMap.get(s.id);
+        return loc
+          ? { ...s, passwordHash: loc.passwordHash ?? null, passwordSalt: loc.passwordSalt ?? null }
+          : s;
+      });
+      onMerged({ ...merged, syncedAt: Date.now() });
+    },
+    (err) => {
+      lastError = formatError(err);
+      window.dispatchEvent(
+        new CustomEvent('vimal:rtdb-status', { detail: { connected, error: lastError } })
+      );
+    }
+  );
+}
+
+window.VimalRTDB = {
+  databaseUrl: DATABASE_URL,
+  isConnected: () => connected,
+  getLastError: () => lastError,
+  isValidVaultId,
+  generateVaultId,
+  saveMeta,
+  upsertFolder,
+  removeFolder,
+  upsertCategory,
+  removeCategory,
+  upsertDoc,
+  removeDoc,
+  upsertShare,
+  removeShare,
+  syncVault,
+  subscribeVault,
+};
+window.dispatchEvent(new CustomEvent('vimal:rtdb-ready'));
+</script>
 </body>
 </html>
