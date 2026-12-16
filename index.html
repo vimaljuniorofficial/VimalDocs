@@ -2214,11 +2214,47 @@ async function displaySharedDoc(share, doc, accessToken, wrap) {
   }
 }
 
+async function fetchJsonSafe(url, timeoutMs = 12000) {
+  try {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+    if (timer) clearTimeout(timer);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) throw new Error('Unexpected response format');
+    return await res.json();
+  } catch (fetchErr) {
+    return await new Promise((resolve, reject) => {
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', url, true);
+        xhr.timeout = timeoutMs;
+        xhr.setRequestHeader('Accept', 'application/json');
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try { resolve(JSON.parse(xhr.responseText)); }
+            catch (e) { reject(e); }
+          } else {
+            reject(new Error(`HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => reject(fetchErr || new Error('Network error'));
+        xhr.ontimeout = () => reject(new Error('Request timed out'));
+        xhr.send();
+      } catch (xhrErr) {
+        reject(fetchErr || xhrErr);
+      }
+    });
+  }
+}
+
+let loadErrorMsg = '';
+
 async function fetchLibrary(initial = false) {
   try {
-    const res = await fetch('/api/public/library', { cache: 'no-store' });
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await fetchJsonSafe('/api/public/library');
+    loadErrorMsg = '';
     state.settings = { ...state.settings, ...(data.settings || {}) };
     state.categories = Array.isArray(data.categories) ? data.categories : [];
     state.folders = Array.isArray(data.folders) ? data.folders : [];
@@ -2240,7 +2276,29 @@ async function fetchLibrary(initial = false) {
 
     applyTheme();
     render();
-  } catch (_) {}
+    return true;
+  } catch (err) {
+    if (initial) {
+      loadErrorMsg = (err && err.message) ? err.message : 'Unable to reach library server';
+      applyTheme();
+      renderBrand();
+      renderNav();
+      updateStorageUI();
+      $('#view').innerHTML = `
+        <div class="empty">
+          <div class="empty-ic">${icon('ban')}</div>
+          <h3>Unable to load document library</h3>
+          <p>${esc(loadErrorMsg)}. Please check your connection and try again.</p>
+          <button type="button" class="btn primary" id="retryLoadBtn">Retry</button>
+        </div>`;
+      const btn = $('#retryLoadBtn');
+      if (btn) btn.onclick = () => {
+        $('#view').innerHTML = `<div style="display:grid;place-items:center;padding:80px 0"><div class="spinner"></div></div>`;
+        fetchLibrary(true);
+      };
+    }
+    return false;
+  }
 }
 
 function connectLiveEvents() {
@@ -2313,8 +2371,14 @@ window.addEventListener('focus', () => fetchLibrary(false));
   $('#mobileMenuBtn').innerHTML = icon('menu');
   $('#sideCloseBtn').innerHTML = icon('x');
   applyTheme();
+  renderBrand();
+  renderNav();
 
-  await fetchLibrary(true);
+  let ok = await fetchLibrary(true);
+  if (!ok) {
+    await new Promise(r => setTimeout(r, 900));
+    ok = await fetchLibrary(true);
+  }
   connectLiveEvents();
 
   const pathMatch = location.pathname.match(/^\/share\/([^/]+)/);
