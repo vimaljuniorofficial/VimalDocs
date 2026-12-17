@@ -1876,14 +1876,22 @@ function openDB() {
   return new Promise(resolve => {
     if (_dbBroken || typeof indexedDB === 'undefined') return resolve(null);
     if (_db) return resolve(_db);
+    let settled = false;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const timer = setTimeout(() => { _dbBroken = true; finish(null); }, 1500);
     let req;
-    try { req = indexedDB.open(DB_NAME, 1); } catch (_) { _dbBroken = true; return resolve(null); }
+    try { req = indexedDB.open(DB_NAME, 1); } catch (_) { clearTimeout(timer); _dbBroken = true; return finish(null); }
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
     };
-    req.onsuccess = () => { _db = req.result; resolve(_db); };
-    req.onerror = () => { _dbBroken = true; resolve(null); };
+    req.onsuccess = () => { clearTimeout(timer); _db = req.result; finish(_db); };
+    req.onerror = () => { clearTimeout(timer); _dbBroken = true; finish(null); };
+    req.onblocked = () => { clearTimeout(timer); _dbBroken = true; finish(null); };
   });
 }
 async function filePut(id, blob) {
@@ -2111,7 +2119,7 @@ async function ensureSeed() {
   const pdfBlob = buildPdf('Welcome to Vimal Docs', [
     'This is a sample document created automatically.',
     'Use the hidden admin panel to upload, edit and organise documents.',
-    'Admin route: #admin',
+    'Admin route: /admin or #admin',
     'Demo password: vimal@123'
   ]);
   const pdfId = uid('doc');
@@ -3716,7 +3724,7 @@ function adminSettingsHtml() {
     <label class="adm-switch"><input type="checkbox" id="stMaint" ${s.maintenanceMode ? 'checked' : ''} /><span>Enable maintenance mode (hides public site)</span></label>
     <label class="fld-label">Maintenance message</label>
     <textarea id="stMaintMsg" placeholder="We'll be back shortly…">${esc(s.maintenanceMessage || '')}</textarea>
-    <p class="muted" style="font-size:12px;margin-top:10px">The admin panel stays reachable at <span class="mono">#admin</span> even while maintenance mode is on.</p>
+    <p class="muted" style="font-size:12px;margin-top:10px">The admin panel stays reachable at <span class="mono">/admin</span> or <span class="mono">#admin</span> even while maintenance mode is on.</p>
   </div>
 
   <button type="button" class="btn primary lg" data-action="admin-save-settings">${icon('check')} Save settings</button>`;
@@ -3747,15 +3755,29 @@ function saveSettingsFromPage() {
 /* ============================================================
    ROUTER
    ============================================================ */
+function isAdminRoute() {
+  const hash = location.hash.replace(/^#\/?/, '').toLowerCase();
+  const path = location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  return (
+    hash === 'admin' || hash.startsWith('admin/') ||
+    path === 'admin' || path === 'admin.html' || path.startsWith('admin/')
+  );
+}
+
 function exitAdmin() {
   closeAdminDrawer();
-  if (location.hash) location.hash = '';
-  else syncRoute();
+  const path = location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (path === 'admin' || path === 'admin.html' || path.startsWith('admin/')) {
+    history.pushState(null, '', '/');
+  }
+  if (location.hash) {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  syncRoute();
 }
 
 function syncRoute() {
-  const hash = location.hash.replace(/^#\/?/, '').toLowerCase();
-  const isAdmin = hash === 'admin' || hash.startsWith('admin');
+  const isAdmin = isAdminRoute();
 
   if (isAdmin) {
     $('#app').classList.add('hidden');
@@ -3914,12 +3936,20 @@ document.addEventListener('keydown', e => {
 });
 
 window.addEventListener('hashchange', syncRoute);
+window.addEventListener('popstate', syncRoute);
 
 /* ============================================================
    BOOT
    ============================================================ */
 (async function boot() {
-  await ensureSeed();
+  let meta = null;
+  try { meta = JSON.parse(localStorage.getItem(META_KEY) || 'null'); } catch (_) { meta = null; }
+  if (meta && meta.seeded) {
+    state.docs = meta.docs || [];
+    state.folders = meta.folders || [];
+    state.categories = meta.categories || [];
+    state.settings = Object.assign({}, DEFAULT_SETTINGS, meta.settings || {});
+  }
   state.filters.sort = state.settings.defaultSort || 'date-desc';
 
   const savedTheme = (() => { try { return localStorage.getItem('vimal_docs_theme'); } catch (_) { return null; } })();
@@ -3929,6 +3959,18 @@ window.addEventListener('hashchange', syncRoute);
   try { adminState.authed = sessionStorage.getItem(SESSION_KEY) === '1'; } catch (_) {}
 
   syncRoute();
+
+  if (!(meta && meta.seeded)) {
+    try { await ensureSeed(); } catch (_) {}
+    state.filters.sort = state.settings.defaultSort || 'date-desc';
+    if (!savedTheme) {
+      state.theme = state.settings.defaultTheme || 'light';
+      applyTheme();
+    }
+    if (!isAdminRoute() || adminState.authed) {
+      syncRoute();
+    }
+  }
 })();
 </script>
 </body>
