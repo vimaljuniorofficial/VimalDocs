@@ -12,6 +12,8 @@
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin />
+  <link rel="dns-prefetch" href="https://cdnjs.cloudflare.com" />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
@@ -831,7 +833,7 @@
       padding: 18px;
       pointer-events: auto;
       opacity: 0;
-      transition: opacity 0.18s ease;
+      transition: opacity 0.14s ease;
     }
     .modal-backdrop.show { opacity: 1; }
     .modal {
@@ -968,6 +970,13 @@
       box-shadow: var(--shadow);
       overflow: hidden;
       flex: none;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .pdf-page-card.pending {
+      background: var(--elev);
     }
     .pdf-page-card canvas { display: block; width: 100%; height: auto; }
     .pv-nav {
@@ -1203,18 +1212,6 @@
     .adm-unlock-btn .ic { width: 16px; height: 16px; }
     .adm-unlock-btn:hover { background: #1d4ed8; }
     .adm-unlock-btn:active { transform: scale(0.98); }
-    .adm-demo-hint {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      margin-top: 16px;
-      padding: 6px 12px;
-      font-size: 12px;
-      color: var(--muted);
-      font-weight: 500;
-    }
-    .adm-demo-hint .ic { width: 13px; height: 13px; }
-    .adm-demo-hint strong { font-family: var(--font-mono); color: var(--accent); font-weight: 700; }
     .adm-back-btn {
       width: 100%;
       margin-top: 12px;
@@ -1888,7 +1885,7 @@ function icon(name) {
 }
 
 /* ============================================================
-   STORAGE LAYER
+   STORAGE & FAST PREVIEW CACHE LAYER
    ============================================================ */
 const DB_NAME = 'vimal_docs_files';
 const DB_STORE = 'files';
@@ -1903,6 +1900,12 @@ const CLIENT_ID = uid('cli');
 let _db = null;
 let _dbBroken = false;
 const _memFiles = new Map();
+const _inflightFileGets = new Map();
+const _textCache = new Map();
+const _pdfDocCache = new Map();
+const _pdfPageBitmapCache = new Map();
+const _prefetchedIds = new Set();
+const _decodedImgIds = new Set();
 
 let _rtdb = null;
 let _rtdbStatus = 'connecting'; // 'connecting' | 'connected' | 'denied' | 'offline'
@@ -1976,7 +1979,7 @@ async function rtdbGetFile(id) {
     const val = snap && snap.val ? snap.val() : null;
     if (!val || !val.b64) return null;
     const blob = base64ToBlob(val.b64, val.mime);
-    try { await filePut(id, blob); } catch (_) {}
+    filePut(id, blob).catch(() => {});
     _rtdbStatus = 'connected';
     return blob;
   } catch (err) {
@@ -2062,27 +2065,38 @@ async function filePut(id, blob) {
 }
 async function fileGet(id) {
   if (_memFiles.has(id)) return _memFiles.get(id);
-  const db = await openDB();
-  let localBlob = null;
-  if (db) {
-    localBlob = await new Promise(resolve => {
-      try {
-        const tx = db.transaction(DB_STORE, 'readonly');
-        const rq = tx.objectStore(DB_STORE).get(id);
-        rq.onsuccess = () => resolve(rq.result || null);
-        rq.onerror = () => resolve(null);
-      } catch (_) {
-        resolve(null);
+  if (_inflightFileGets.has(id)) return _inflightFileGets.get(id);
+
+  const p = (async () => {
+    try {
+      const db = await openDB();
+      let localBlob = null;
+      if (db) {
+        localBlob = await new Promise(resolve => {
+          try {
+            const tx = db.transaction(DB_STORE, 'readonly');
+            const rq = tx.objectStore(DB_STORE).get(id);
+            rq.onsuccess = () => resolve(rq.result || null);
+            rq.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
       }
-    });
-  }
-  if (localBlob) {
-    _memFiles.set(id, localBlob);
-    return localBlob;
-  }
-  const cloudBlob = await rtdbGetFile(id);
-  if (cloudBlob) _memFiles.set(id, cloudBlob);
-  return cloudBlob;
+      if (localBlob) {
+        _memFiles.set(id, localBlob);
+        return localBlob;
+      }
+      const cloudBlob = await rtdbGetFile(id);
+      if (cloudBlob) _memFiles.set(id, cloudBlob);
+      return cloudBlob;
+    } finally {
+      _inflightFileGets.delete(id);
+    }
+  })();
+
+  _inflightFileGets.set(id, p);
+  return p;
 }
 async function fileDel(id) {
   _memFiles.delete(id);
@@ -2109,9 +2123,19 @@ async function getDocUrl(id) {
   urlCache.set(id, url);
   return url;
 }
+function clearDocPreviewCache(id) {
+  _textCache.delete(id);
+  _pdfDocCache.delete(id);
+  _prefetchedIds.delete(id);
+  _decodedImgIds.delete(id);
+  for (const key of _pdfPageBitmapCache.keys()) {
+    if (key.startsWith(id + ':')) _pdfPageBitmapCache.delete(key);
+  }
+}
 function revokeDocUrl(id) {
   const u = urlCache.get(id);
   if (u) { URL.revokeObjectURL(u); urlCache.delete(id); }
+  clearDocPreviewCache(id);
 }
 function hydrateImages(root = document) {
   $$('img[data-doc-id]', root).forEach(async img => {
@@ -2125,6 +2149,57 @@ function hydrateImages(root = document) {
       img.style.display = 'none';
     }
   });
+}
+
+async function prefetchDoc(id) {
+  if (!id || _prefetchedIds.has(id)) return;
+  const doc = state.docs.find(d => d.id === id);
+  if (!doc) return;
+  _prefetchedIds.add(id);
+
+  try {
+    const ext = (doc.ext || '').toLowerCase();
+    const [blob, url] = await Promise.all([fileGet(id), getDocUrl(id)]);
+    if (!blob) { _prefetchedIds.delete(id); return; }
+
+    if (ext === 'pdf') {
+      ensurePdfJs()
+        .then(pdfjs => getParsedPdf(id, blob, pdfjs))
+        .catch(() => {});
+    } else if (isImageExt(ext) && url && !_decodedImgIds.has(id)) {
+      _decodedImgIds.add(id);
+      const im = new Image();
+      im.src = url;
+      if (im.decode) im.decode().catch(() => {});
+    } else if (['txt', 'csv', 'json', 'md', 'log'].includes(ext) && !_textCache.has(id)) {
+      blob.text().then(t => _textCache.set(id, t.slice(0, 400000))).catch(() => {});
+    }
+  } catch (_) {
+    _prefetchedIds.delete(id);
+  }
+}
+
+function scheduleIdleWarmup() {
+  if (isAdminRoute() || !isSiteUnlocked() || state.settings.maintenanceMode) return;
+  const run = () => {
+    if (!isSiteUnlocked() || state.settings.maintenanceMode) return;
+    if (state.docs.some(d => (d.ext || '').toLowerCase() === 'pdf')) {
+      ensurePdfJs().catch(() => {});
+    }
+    const topIds = state.docs
+      .slice()
+      .sort((a, b) => (b.featured ? 1 : 0) - (a.featured ? 1 : 0) || (b.uploadDate || b.createdAt) - (a.uploadDate || a.createdAt))
+      .slice(0, 4)
+      .map(d => d.id);
+    topIds.forEach((docId, idx) => {
+      setTimeout(() => prefetchDoc(docId), idx * 90);
+    });
+  };
+  if ('requestIdleCallback' in window) {
+    window.requestIdleCallback(run, { timeout: 1000 });
+  } else {
+    setTimeout(run, 180);
+  }
 }
 
 /* ============================================================
@@ -2366,8 +2441,7 @@ async function ensureSeed() {
   const pdfBlob = buildPdf('Welcome to Vimal Docs', [
     'This is a sample document created automatically.',
     'Use the hidden admin panel to upload, edit and organise documents.',
-    'Admin route: /admin or #admin',
-    'Demo password: vimal@123'
+    'Admin route: /admin or #admin'
   ]);
   const pdfId = uid('doc');
   await filePut(pdfId, pdfBlob);
@@ -2501,8 +2575,9 @@ function openModal(html, cls = '') {
 function closeModal(el) {
   el = el || $('#modals').lastElementChild;
   if (!el) return;
+  if (el._cleanup) { try { el._cleanup(); } catch (_) {} }
   el.style.opacity = '0';
-  setTimeout(() => el.remove(), 180);
+  setTimeout(() => el.remove(), 140);
 }
 function closeAllModals() { $$('#modals .modal-backdrop').forEach(closeModal); }
 
@@ -2776,7 +2851,6 @@ function renderSiteLock() {
   if (lockPage.classList.contains('on') && existingInput) return;
 
   const siteName = state.settings.siteName || 'Vimal Docs';
-  const isDefaultPass = state.settings.sitePasscode === '1234';
   lockPage.classList.add('on');
   lockPage.innerHTML = `
     <div class="adm-login-wrap">
@@ -2790,7 +2864,6 @@ function renderSiteLock() {
         </div>
         <div class="adm-login-err" id="siteLockErr"></div>
         <button type="button" class="adm-unlock-btn" data-action="site-unlock">${icon('lock')} Unlock site</button>
-        ${isDefaultPass ? `<div class="adm-demo-hint">${icon('key')} Default passcode <strong>1234</strong></div>` : ''}
       </div>
     </div>`;
 
@@ -2822,6 +2895,7 @@ function doSiteUnlock() {
     const lp = $('#siteLockPage');
     if (lp) { lp.classList.remove('on'); lp.innerHTML = ''; }
     render();
+    scheduleIdleWarmup();
     toast('Unlocked', 'ok');
   } else {
     const err = $('#siteLockErr');
@@ -3199,7 +3273,7 @@ function viewCategories() {
 }
 
 /* ============================================================
-   DOWNLOAD / PREVIEW
+   DOWNLOAD / FAST PREVIEW
    ============================================================ */
 async function downloadDoc(id) {
   const d = state.docs.find(x => x.id === id);
@@ -3271,14 +3345,39 @@ function ensurePdfJs() {
   return _pdfJsPromise;
 }
 
-async function renderPdfFromBlob(stage, docId, fileUrl) {
-  try {
-    const [pdfjs, blob] = await Promise.all([ensurePdfJs(), fileGet(docId)]);
-    if (!blob) throw new Error('Missing PDF blob');
+function getParsedPdf(docId, blob, pdfjs) {
+  if (_pdfDocCache.has(docId)) return _pdfDocCache.get(docId);
+  const promise = (async () => {
     const data = new Uint8Array(await blob.arrayBuffer());
-    const pdf = await pdfjs.getDocument({ data }).promise;
+    return pdfjs.getDocument({ data }).promise;
+  })().catch(err => {
+    _pdfDocCache.delete(docId);
+    throw err;
+  });
+  _pdfDocCache.set(docId, promise);
+  return promise;
+}
+
+function cachePdfCanvas(key, canvas) {
+  if (_pdfPageBitmapCache.size >= 30) {
+    const oldest = _pdfPageBitmapCache.keys().next().value;
+    if (oldest) _pdfPageBitmapCache.delete(oldest);
+  }
+  _pdfPageBitmapCache.set(key, canvas);
+}
+
+let _previewGen = 0;
+
+async function renderPdfFromBlob(stage, modalEl, docId, fileUrl, blob, gen) {
+  try {
+    const pdfjs = await ensurePdfJs();
+    if (!blob) blob = await fileGet(docId);
+    if (!blob) throw new Error('Missing PDF blob');
+
+    const pdf = await getParsedPdf(docId, blob, pdfjs);
+    if (gen !== _previewGen || !document.body.contains(stage)) return;
+
     const total = pdf.numPages;
-    if (!document.body.contains(stage)) return;
 
     stage.innerHTML = `<div class="pdf-viewer">
       <div class="pdf-bar">
@@ -3311,29 +3410,115 @@ async function renderPdfFromBlob(stage, docId, fileUrl) {
     fitBtn.onclick = () => { zoom = 1; applyZoom(); };
 
     const containerW = Math.max(pagesEl.clientWidth - 12, 280);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const targetCssW = Math.min(containerW, 880);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const widthBucket = Math.round(targetCssW / 40) * 40;
 
+    // Inspect Page 1 first so we have instant sizing & immediate first paint
+    const firstPage = await pdf.getPage(1);
+    if (gen !== _previewGen || !document.body.contains(pagesEl)) return;
+    const firstBase = firstPage.getViewport({ scale: 1 });
+    const aspect = firstBase.height / Math.max(firstBase.width, 1);
+
+    const pageCards = [];
     for (let p = 1; p <= total; p++) {
-      if (!document.body.contains(pagesEl)) return;
-      const page = await pdf.getPage(p);
-      const baseVp = page.getViewport({ scale: 1 });
-      const targetCssW = Math.min(containerW, 880);
-      const renderScale = (targetCssW / baseVp.width) * dpr;
-      const vp = page.getViewport({ scale: Math.max(renderScale, 1.5) });
-
       const card = document.createElement('div');
-      card.className = 'pdf-page-card';
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(vp.width);
-      canvas.height = Math.floor(vp.height);
-      const ctx = canvas.getContext('2d');
-      if (!ctx) continue;
-      card.appendChild(canvas);
+      card.className = 'pdf-page-card pending';
+      card.dataset.page = String(p);
+      card.style.aspectRatio = `${firstBase.width} / ${firstBase.height}`;
+      if (p > 1) {
+        card.innerHTML = '<div class="spinner" style="width:22px;height:22px;border-width:2px"></div>';
+      }
       pagesEl.appendChild(card);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      pageCards.push(card);
+    }
+
+    const renderQueue = new Set();
+    const renderPageCard = async (p, pageObj) => {
+      if (gen !== _previewGen || !document.body.contains(pagesEl)) return;
+      const card = pageCards[p - 1];
+      if (!card || card.dataset.rendered === '1' || renderQueue.has(p)) return;
+      renderQueue.add(p);
+
+      try {
+        const cacheKey = `${docId}:${p}:${widthBucket}:${dpr}`;
+        const cached = _pdfPageBitmapCache.get(cacheKey);
+        if (cached) {
+          const clone = document.createElement('canvas');
+          clone.width = cached.width;
+          clone.height = cached.height;
+          const cctx = clone.getContext('2d');
+          if (cctx) {
+            cctx.drawImage(cached, 0, 0);
+            card.style.aspectRatio = `${cached.width} / ${cached.height}`;
+            card.classList.remove('pending');
+            card.innerHTML = '';
+            card.appendChild(clone);
+            card.dataset.rendered = '1';
+            return;
+          }
+        }
+
+        const page = pageObj || await pdf.getPage(p);
+        if (gen !== _previewGen || !document.body.contains(pagesEl)) return;
+        const baseVp = page.getViewport({ scale: 1 });
+        const renderScale = Math.max((targetCssW / baseVp.width) * dpr, 1.35);
+        const vp = page.getViewport({ scale: renderScale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(vp.width);
+        canvas.height = Math.floor(vp.height);
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (!ctx) return;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        if (gen !== _previewGen || !document.body.contains(pagesEl)) return;
+
+        card.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
+        card.classList.remove('pending');
+        card.innerHTML = '';
+        card.appendChild(canvas);
+        card.dataset.rendered = '1';
+        cachePdfCanvas(cacheKey, canvas);
+      } finally {
+        renderQueue.delete(p);
+      }
+    };
+
+    // Paint page 1 immediately
+    await renderPageCard(1, firstPage);
+    if (gen !== _previewGen || !document.body.contains(pagesEl)) return;
+
+    // Pre-render page 2 right away for seamless scrolling
+    if (total >= 2) {
+      requestAnimationFrame(() => renderPageCard(2));
+    }
+
+    if (total > 2 && 'IntersectionObserver' in window) {
+      const obs = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const pg = parseInt(entry.target.dataset.page || '0', 10);
+            if (pg > 0) {
+              obs.unobserve(entry.target);
+              renderPageCard(pg);
+              if (pg + 1 <= total) renderPageCard(pg + 1);
+            }
+          }
+        }
+      }, { root: pagesEl, rootMargin: '650px 0px' });
+
+      for (let p = 2; p <= total; p++) obs.observe(pageCards[p - 1]);
+      if (modalEl) modalEl._cleanup = () => obs.disconnect();
+    } else {
+      for (let p = 2; p <= total; p++) {
+        await renderPageCard(p);
+      }
     }
   } catch (_) {
-    if (!document.body.contains(stage)) return;
+    if (gen !== _previewGen || !document.body.contains(stage)) return;
     stage.innerHTML = `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:10px">
       <div class="pdf-bar">
         <span class="muted">Using browser PDF viewer</span>
@@ -3408,14 +3593,40 @@ function showPreview() {
     </div>`, 'preview-modal');
 
   loadPreviewContent(doc, el);
+
+  // Prefetch adjacent items so Prev/Next switches feel instantaneous
+  if (canNext) prefetchDoc(state.previewList[state.previewIndex + 1]);
+  if (canPrev) prefetchDoc(state.previewList[state.previewIndex - 1]);
 }
 
 async function loadPreviewContent(doc, modalEl) {
   const stage = $('#pvStage', modalEl);
   if (!stage) return;
+  const gen = ++_previewGen;
   const ext = (doc.ext || '').toLowerCase();
-  const [fileUrl, blob] = await Promise.all([getDocUrl(doc.id), fileGet(doc.id)]);
-  if (!document.body.contains(stage)) return;
+
+  // Synchronous fast path for cached text files
+  if (['txt', 'csv', 'json', 'md', 'log'].includes(ext) && _textCache.has(doc.id)) {
+    stage.innerHTML = `<pre>${esc(_textCache.get(doc.id))}</pre>`;
+    return;
+  }
+
+  // Synchronous fast path if blob/url already in memory
+  let blob = _memFiles.get(doc.id) || null;
+  let fileUrl = urlCache.get(doc.id) || null;
+  if (blob && !fileUrl) {
+    fileUrl = URL.createObjectURL(blob);
+    urlCache.set(doc.id, fileUrl);
+  }
+
+  if (!blob) {
+    blob = await fileGet(doc.id);
+    if (gen !== _previewGen || !document.body.contains(stage)) return;
+    if (blob && !fileUrl) {
+      fileUrl = urlCache.get(doc.id) || URL.createObjectURL(blob);
+      urlCache.set(doc.id, fileUrl);
+    }
+  }
 
   if (!fileUrl && !blob) {
     stage.innerHTML = `<div class="modal" style="text-align:center;max-width:360px"><p class="desc" style="margin-bottom:0">File data is unavailable.</p></div>`;
@@ -3423,18 +3634,19 @@ async function loadPreviewContent(doc, modalEl) {
   }
 
   if (isImageExt(ext) && fileUrl) {
-    stage.innerHTML = `<img src="${esc(fileUrl)}" alt="${esc(doc.title)}" id="pvImg">`;
+    stage.innerHTML = `<img src="${esc(fileUrl)}" alt="${esc(doc.title)}" id="pvImg" decoding="async">`;
     $('#pvImg', stage).onclick = e => {
       const z = e.currentTarget.classList.toggle('zoomed');
       stage.classList.toggle('is-zoomed', z);
     };
   } else if (ext === 'pdf') {
-    await renderPdfFromBlob(stage, doc.id, fileUrl || '');
+    await renderPdfFromBlob(stage, modalEl, doc.id, fileUrl || '', blob, gen);
   } else if (['txt', 'csv', 'json', 'md', 'log'].includes(ext) && blob) {
     try {
-      const text = await blob.text();
-      if (!document.body.contains(stage)) return;
-      stage.innerHTML = `<pre>${esc(text.slice(0, 400000))}</pre>`;
+      const text = _textCache.has(doc.id) ? _textCache.get(doc.id) : (await blob.text()).slice(0, 400000);
+      _textCache.set(doc.id, text);
+      if (gen !== _previewGen || !document.body.contains(stage)) return;
+      stage.innerHTML = `<pre>${esc(text)}</pre>`;
     } catch (_) {
       stage.innerHTML = `<div class="modal" style="text-align:center;max-width:360px"><p class="desc" style="margin-bottom:0">Could not load text preview.</p></div>`;
     }
@@ -3486,7 +3698,6 @@ function renderAdmin() {
           </div>
           <div class="adm-login-err" id="admErr"></div>
           <button type="button" class="adm-unlock-btn" data-action="admin-login">${icon('lock')} Unlock admin panel</button>
-          <div class="adm-demo-hint">${icon('key')} Demo password <strong>vimal@123</strong></div>
           <button type="button" class="adm-back-btn" data-action="exit-admin">${icon('back')} Back to site</button>
         </div>
       </div>`;
@@ -4080,7 +4291,7 @@ function adminSettingsHtml() {
     <div class="panel-head"><h3 class="adm-panel-head">${icon('lock')} Site Access Passcode</h3></div>
     <label class="adm-switch"><input type="checkbox" id="stPassEnabled" ${s.sitePasscodeEnabled !== false ? 'checked' : ''} /><span>Require passcode when opening the site</span></label>
     <label class="fld-label">Site passcode</label>
-    <input id="stPasscode" type="text" placeholder="e.g. 1234" value="${esc(s.sitePasscode || '1234')}" />
+    <input id="stPasscode" type="text" placeholder="Enter site passcode" value="${esc(s.sitePasscode || '1234')}" />
     <p class="muted" style="font-size:12px;margin-top:8px">Synced across all devices via Firebase Realtime Database. Changing the passcode locks any active visitor sessions.</p>
   </div>
 
@@ -4160,8 +4371,23 @@ function syncRoute() {
 }
 
 /* ============================================================
-   GLOBAL EVENT DELEGATION
+   GLOBAL EVENT DELEGATION & PREFETCH TRIGGERS
    ============================================================ */
+document.addEventListener('pointerenter', e => {
+  const card = e.target && e.target.closest ? e.target.closest('[data-action="open"][data-id]') : null;
+  if (card && card.dataset.id) prefetchDoc(card.dataset.id);
+}, true);
+
+document.addEventListener('touchstart', e => {
+  const card = e.target && e.target.closest ? e.target.closest('[data-action="open"][data-id]') : null;
+  if (card && card.dataset.id) prefetchDoc(card.dataset.id);
+}, { passive: true, capture: true });
+
+document.addEventListener('focusin', e => {
+  const card = e.target && e.target.closest ? e.target.closest('[data-action="open"][data-id]') : null;
+  if (card && card.dataset.id) prefetchDoc(card.dataset.id);
+});
+
 document.addEventListener('click', e => {
   const navEl = e.target.closest('[data-nav]');
   if (navEl) { navigate(navEl.dataset.nav); return; }
@@ -4371,6 +4597,7 @@ window.addEventListener('popstate', syncRoute);
   }
 
   startRtdbSync();
+  scheduleIdleWarmup();
 })();
 </script>
 </body>
