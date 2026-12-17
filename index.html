@@ -13,6 +13,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
   <style>
     :root {
       --font-display: 'Bricolage Grotesque', system-ui, -apple-system, sans-serif;
@@ -1015,7 +1017,7 @@
     .kv span:first-child { color: var(--muted); flex: none; }
     .kv span:last-child { font-family: var(--font-mono); font-weight: 500; text-align: right; word-break: break-word; }
 
-    #maintenancePage {
+    #maintenancePage, #siteLockPage {
       position: fixed;
       inset: 0;
       z-index: 450;
@@ -1023,7 +1025,29 @@
       padding: 24px;
       display: none;
     }
-    #maintenancePage.on { display: grid; place-items: center; }
+    #maintenancePage.on, #siteLockPage.on { display: grid; place-items: center; }
+    #siteLockPage { z-index: 460; padding: 0; }
+    .adm-alert {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      border-radius: 12px;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.1);
+      color: var(--text);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .adm-alert .ic { color: var(--warn); margin-top: 1px; }
+    .adm-alert code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
     .share-card {
       width: 100%;
       max-width: 480px;
@@ -1743,6 +1767,7 @@
           <div class="topbar-title" id="topbarTitle">Dashboard</div>
         </div>
         <div class="topbar-actions">
+          <button type="button" class="btn icon hidden" id="siteLockBtn" data-action="lock-site" title="Lock site" aria-label="Lock site"></button>
           <button type="button" class="btn icon" id="themeBtn" data-action="toggle-theme" title="Toggle theme" aria-label="Toggle theme"></button>
         </div>
       </header>
@@ -1755,6 +1780,8 @@
   </div>
 
   <div id="adminRoot"></div>
+
+  <div id="siteLockPage"></div>
 
   <div id="maintenancePage" class="vault-grid-bg">
     <div class="share-card" style="text-align:center">
@@ -1867,10 +1894,134 @@ const DB_NAME = 'vimal_docs_files';
 const DB_STORE = 'files';
 const META_KEY = 'vimal_docs_meta_v2';
 const SESSION_KEY = 'vimal_docs_admin_session';
+const SITE_LOCK_KEY = 'vimal_docs_site_pass';
+const RTDB_URL = 'https://vimaldocs-88b6c-default-rtdb.asia-southeast1.firebasedatabase.app';
+const RTDB_ROOT = 'vimal_docs';
+const RTDB_MAX_FILE_BYTES = 9 * 1024 * 1024;
+const CLIENT_ID = uid('cli');
 
 let _db = null;
 let _dbBroken = false;
 const _memFiles = new Map();
+
+let _rtdb = null;
+let _rtdbStatus = 'connecting'; // 'connecting' | 'connected' | 'denied' | 'offline'
+let _lastSavedRev = '';
+
+function getRtdb() {
+  if (_rtdb) return _rtdb;
+  if (typeof window.firebase === 'undefined' || !window.firebase.database) return null;
+  try {
+    const app = window.firebase.apps && window.firebase.apps.length
+      ? window.firebase.app()
+      : window.firebase.initializeApp({ databaseURL: RTDB_URL });
+    _rtdb = app.database();
+    return _rtdb;
+  } catch (_) {
+    return null;
+  }
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const idx = res.indexOf(',');
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Encode failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || 'application/octet-stream' });
+}
+
+async function rtdbPutFile(id, blob) {
+  const db = getRtdb();
+  if (!db) return;
+  if (blob.size > RTDB_MAX_FILE_BYTES) {
+    toast('Saved locally (files over 9 MB skip cloud sync)', '');
+    return;
+  }
+  try {
+    const b64 = await blobToBase64(blob);
+    await db.ref(`${RTDB_ROOT}/files/${id}`).set({
+      mime: blob.type || 'application/octet-stream',
+      size: blob.size,
+      b64,
+      updatedAt: Date.now()
+    });
+    _rtdbStatus = 'connected';
+  } catch (err) {
+    if (err && /permission/i.test(String(err.code || err.message || ''))) _rtdbStatus = 'denied';
+    throw err;
+  }
+}
+
+async function rtdbGetFile(id) {
+  const db = getRtdb();
+  if (!db) return null;
+  try {
+    const snap = await Promise.race([
+      db.ref(`${RTDB_ROOT}/files/${id}`).once('value'),
+      new Promise(res => setTimeout(() => res(null), 8000))
+    ]);
+    const val = snap && snap.val ? snap.val() : null;
+    if (!val || !val.b64) return null;
+    const blob = base64ToBlob(val.b64, val.mime);
+    try { await filePut(id, blob); } catch (_) {}
+    _rtdbStatus = 'connected';
+    return blob;
+  } catch (err) {
+    if (err && /permission/i.test(String(err.code || err.message || ''))) _rtdbStatus = 'denied';
+    return null;
+  }
+}
+
+async function rtdbDelFile(id) {
+  const db = getRtdb();
+  if (!db) return;
+  try {
+    await db.ref(`${RTDB_ROOT}/files/${id}`).remove();
+  } catch (_) {}
+}
+
+function normalizeRemoteMeta(raw) {
+  const docsRaw = Array.isArray(raw.docs) ? raw.docs : Object.values(raw.docs || {});
+  const foldersRaw = Array.isArray(raw.folders) ? raw.folders : Object.values(raw.folders || {});
+  const catsRaw = Array.isArray(raw.categories) ? raw.categories : Object.values(raw.categories || {});
+  return {
+    docs: docsRaw.filter(Boolean).map(d => ({
+      ...d,
+      categoryId: d.categoryId || null,
+      folderId: d.folderId || null,
+      description: d.description || '',
+      tags: Array.isArray(d.tags) ? d.tags : Object.values(d.tags || {}),
+      featured: !!d.featured,
+      size: Number(d.size) || 0,
+      uploadDate: Number(d.uploadDate || d.createdAt) || Date.now(),
+      createdAt: Number(d.createdAt || d.uploadDate) || Date.now()
+    })),
+    folders: foldersRaw.filter(Boolean).map(f => ({
+      ...f,
+      description: f.description || '',
+      parentId: f.parentId || null
+    })),
+    categories: catsRaw.filter(Boolean).map(c => ({
+      ...c,
+      description: c.description || '',
+      color: normalizeHex(c.color)
+    })),
+    settings: Object.assign({}, DEFAULT_SETTINGS, raw.settings || {})
+  };
+}
 
 function openDB() {
   return new Promise(resolve => {
@@ -1895,35 +2046,57 @@ function openDB() {
   });
 }
 async function filePut(id, blob) {
+  _memFiles.set(id, blob);
   const db = await openDB();
-  if (!db) { _memFiles.set(id, blob); return; }
+  if (!db) return;
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).put(blob, id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Storage write failed'));
+    try {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      tx.objectStore(DB_STORE).put(blob, id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Storage write failed'));
+    } catch (_) {
+      resolve();
+    }
   });
 }
 async function fileGet(id) {
   if (_memFiles.has(id)) return _memFiles.get(id);
   const db = await openDB();
-  if (!db) return null;
-  return new Promise(resolve => {
-    const tx = db.transaction(DB_STORE, 'readonly');
-    const rq = tx.objectStore(DB_STORE).get(id);
-    rq.onsuccess = () => resolve(rq.result || null);
-    rq.onerror = () => resolve(null);
-  });
+  let localBlob = null;
+  if (db) {
+    localBlob = await new Promise(resolve => {
+      try {
+        const tx = db.transaction(DB_STORE, 'readonly');
+        const rq = tx.objectStore(DB_STORE).get(id);
+        rq.onsuccess = () => resolve(rq.result || null);
+        rq.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+  if (localBlob) {
+    _memFiles.set(id, localBlob);
+    return localBlob;
+  }
+  const cloudBlob = await rtdbGetFile(id);
+  if (cloudBlob) _memFiles.set(id, cloudBlob);
+  return cloudBlob;
 }
 async function fileDel(id) {
-  if (_memFiles.has(id)) { _memFiles.delete(id); return; }
+  _memFiles.delete(id);
   const db = await openDB();
   if (!db) return;
   return new Promise(resolve => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => resolve();
+    try {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      tx.objectStore(DB_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch (_) {
+      resolve();
+    }
   });
 }
 
@@ -1967,6 +2140,8 @@ const DEFAULT_SETTINGS = {
   showRecent: true,
   recentLimit: 8,
   showFeatured: true,
+  sitePasscodeEnabled: true,
+  sitePasscode: '1234',
   maintenanceMode: false,
   maintenanceMessage: '',
   storageLimitBytes: 10 * 1024 * 1024 * 1024
@@ -2004,7 +2179,7 @@ const catName = id => (state.categories.find(c => c.id === id) || {}).name || 'U
 const folderObj = id => state.folders.find(f => f.id === id) || null;
 const folderName = id => (folderObj(id) || {}).name || null;
 
-function saveMeta() {
+function saveLocalMeta() {
   try {
     localStorage.setItem(META_KEY, JSON.stringify({
       seeded: true,
@@ -2016,6 +2191,78 @@ function saveMeta() {
   } catch (_) {
     toast('Could not save — browser storage is full', 'err');
   }
+}
+
+function saveMeta(syncCloud = true) {
+  saveLocalMeta();
+  if (!syncCloud) return;
+  const db = getRtdb();
+  if (!db) return;
+  const rev = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  _lastSavedRev = rev;
+  const payload = JSON.parse(JSON.stringify({
+    seeded: true,
+    docs: state.docs,
+    folders: state.folders,
+    categories: state.categories,
+    settings: state.settings,
+    rev,
+    updatedBy: CLIENT_ID,
+    updatedAt: Date.now()
+  }));
+  db.ref(`${RTDB_ROOT}/meta`).set(payload).then(() => {
+    _rtdbStatus = 'connected';
+  }).catch(err => {
+    if (err && /permission/i.test(String(err.code || err.message || ''))) {
+      _rtdbStatus = 'denied';
+      toast('Firebase permission denied — check RTDB Rules', 'err');
+    } else {
+      _rtdbStatus = 'offline';
+    }
+  });
+}
+
+function startRtdbSync() {
+  const db = getRtdb();
+  if (!db) { _rtdbStatus = 'offline'; return; }
+  db.ref(`${RTDB_ROOT}/meta`).on('value', snap => {
+    _rtdbStatus = 'connected';
+    const val = snap.val();
+    if (!val || !val.seeded) return;
+    if (val.rev && val.rev === _lastSavedRev) return;
+
+    const prevKeys = new Set(state.docs.map(d => d.id));
+    const norm = normalizeRemoteMeta(val);
+    state.docs = norm.docs;
+    state.folders = norm.folders;
+    state.categories = norm.categories;
+    state.settings = norm.settings;
+    state.filters.sort = state.settings.defaultSort || state.filters.sort || 'date-desc';
+
+    prevKeys.forEach(id => {
+      if (!state.docs.some(d => d.id === id)) {
+        state.selection.delete(id);
+        revokeDocUrl(id);
+      }
+    });
+
+    saveLocalMeta();
+    const hasOpenModal = !!($('#modals') && $('#modals').children.length);
+    if (isAdminRoute()) {
+      if (!hasOpenModal && adminState.authed) renderAdmin();
+    } else {
+      if (!hasOpenModal) render();
+    }
+  }, err => {
+    if (err && /permission/i.test(String(err.code || err.message || ''))) {
+      _rtdbStatus = 'denied';
+      if (isAdminRoute() && adminState.authed && !($('#modals') && $('#modals').children.length)) {
+        renderAdmin();
+      }
+    } else {
+      _rtdbStatus = 'offline';
+    }
+  });
 }
 
 /* ============================================================
@@ -2199,6 +2446,14 @@ async function ensureSeed() {
   }
 
   saveMeta();
+  const uploads = [
+    rtdbPutFile(pdfId, pdfBlob),
+    rtdbPutFile(idId, idBlob),
+    rtdbPutFile(eduId, eduBlob),
+    rtdbPutFile(txtId, txtBlob)
+  ];
+  if (imgId && imgBlob) uploads.push(rtdbPutFile(imgId, imgBlob));
+  Promise.allSettled(uploads).catch(() => {});
 }
 
 /* ============================================================
@@ -2497,6 +2752,91 @@ function renderBrand() {
   if (menuBtn && !menuBtn.innerHTML.trim()) menuBtn.innerHTML = icon('menu');
   const closeBtn = $('#sideCloseBtn');
   if (closeBtn && !closeBtn.innerHTML.trim()) closeBtn.innerHTML = icon('x');
+  const lockBtn = $('#siteLockBtn');
+  if (lockBtn) {
+    const passOn = !!(state.settings.sitePasscodeEnabled && state.settings.sitePasscode);
+    lockBtn.classList.toggle('hidden', !passOn);
+    if (!lockBtn.innerHTML.trim()) lockBtn.innerHTML = icon('lock');
+  }
+}
+
+function isSiteUnlocked() {
+  if (!state.settings.sitePasscodeEnabled || !state.settings.sitePasscode) return true;
+  try {
+    return sessionStorage.getItem(SITE_LOCK_KEY) === state.settings.sitePasscode;
+  } catch (_) {
+    return false;
+  }
+}
+
+function renderSiteLock() {
+  const lockPage = $('#siteLockPage');
+  if (!lockPage) return;
+  const existingInput = $('#sitePassInput', lockPage);
+  if (lockPage.classList.contains('on') && existingInput) return;
+
+  const siteName = state.settings.siteName || 'Vimal Docs';
+  const isDefaultPass = state.settings.sitePasscode === '1234';
+  lockPage.classList.add('on');
+  lockPage.innerHTML = `
+    <div class="adm-login-wrap">
+      <div class="adm-login-card">
+        <div class="adm-login-logo">${getSafeLogoHtml()}</div>
+        <h2>${esc(siteName)}</h2>
+        <p class="adm-login-desc">Enter the site passcode to open and view documents.</p>
+        <div class="adm-pass-wrap">
+          <input id="sitePassInput" type="password" inputmode="text" autocomplete="off" placeholder="Enter site passcode" />
+          <button type="button" class="adm-pass-toggle" id="sitePassToggle" aria-label="Show passcode">${icon('eye')}</button>
+        </div>
+        <div class="adm-login-err" id="siteLockErr"></div>
+        <button type="button" class="adm-unlock-btn" data-action="site-unlock">${icon('lock')} Unlock site</button>
+        ${isDefaultPass ? `<div class="adm-demo-hint">${icon('key')} Default passcode <strong>1234</strong></div>` : ''}
+      </div>
+    </div>`;
+
+  const pass = $('#sitePassInput', lockPage);
+  if (pass) {
+    pass.addEventListener('keydown', e => { if (e.key === 'Enter') doSiteUnlock(); });
+    setTimeout(() => pass.focus(), 60);
+  }
+  const toggle = $('#sitePassToggle', lockPage);
+  if (toggle) {
+    toggle.addEventListener('click', () => {
+      const p = $('#sitePassInput', lockPage);
+      if (!p) return;
+      const show = p.type === 'password';
+      p.type = show ? 'text' : 'password';
+      toggle.innerHTML = show ? icon('eyeOff') : icon('eye');
+      toggle.setAttribute('aria-label', show ? 'Hide passcode' : 'Show passcode');
+      p.focus();
+    });
+  }
+}
+
+function doSiteUnlock() {
+  const input = $('#sitePassInput');
+  const val = (input ? input.value : '').trim();
+  const expected = String(state.settings.sitePasscode || '');
+  if (val && val === expected) {
+    try { sessionStorage.setItem(SITE_LOCK_KEY, expected); } catch (_) {}
+    const lp = $('#siteLockPage');
+    if (lp) { lp.classList.remove('on'); lp.innerHTML = ''; }
+    render();
+    toast('Unlocked', 'ok');
+  } else {
+    const err = $('#siteLockErr');
+    if (err) err.textContent = 'Incorrect passcode.';
+    if (input) { input.select(); input.focus(); }
+  }
+}
+
+function lockSite() {
+  closeAllModals();
+  closeDrawer();
+  try { sessionStorage.removeItem(SITE_LOCK_KEY); } catch (_) {}
+  const lp = $('#siteLockPage');
+  if (lp) lp.innerHTML = '';
+  render();
 }
 
 function renderNav() {
@@ -2558,6 +2898,16 @@ function navigate(view) {
 }
 
 function render() {
+  if (!isSiteUnlocked()) {
+    $('#app').classList.add('hidden');
+    $('#maintenancePage').classList.remove('on');
+    renderSiteLock();
+    return;
+  }
+
+  const lp = $('#siteLockPage');
+  if (lp) { lp.classList.remove('on'); lp.innerHTML = ''; }
+
   if (state.settings.maintenanceMode) {
     $('#app').classList.add('hidden');
     $('#maintenancePage').classList.add('on');
@@ -3181,6 +3531,10 @@ function renderAdmin() {
 
   const themeIcon = state.theme === 'dark' ? icon('sun') : icon('moon');
 
+  const rtdbWarn = _rtdbStatus === 'denied'
+    ? `<div class="adm-alert">${icon('info')}<div><strong>Firebase RTDB Permission Denied:</strong> Update your Realtime Database Rules at Firebase Console to allow read/write (e.g. <code>{ "rules": { ".read": true, ".write": true } }</code>) so changes sync across all devices.</div></div>`
+    : '';
+
   root.innerHTML = `
     <div class="adm-shell">
       <div class="side-backdrop ${adminState.drawerOpen ? 'on' : ''}" id="admSideBackdrop" data-action="close-adm-drawer"></div>
@@ -3215,7 +3569,7 @@ function renderAdmin() {
           </div>
         </header>
         <main class="adm-main">
-          <div class="adm-main-inner">${content}</div>
+          <div class="adm-main-inner">${rtdbWarn}${content}</div>
         </main>
       </div>
     </div>`;
@@ -3406,9 +3760,11 @@ async function saveDocFromForm(modal) {
       if (id) {
         await filePut(id, blob);
         revokeDocUrl(id);
+        await rtdbPutFile(id, blob).catch(() => {});
       } else {
         const newId = uid('doc');
         await filePut(newId, blob);
+        await rtdbPutFile(newId, blob).catch(() => {});
         doc = { id: newId, createdAt: Date.now(), uploadDate: Date.now() };
         state.docs.push(doc);
       }
@@ -3448,6 +3804,7 @@ function deleteDoc(id) {
       state.docs = state.docs.filter(x => x.id !== id);
       state.selection.delete(id);
       await fileDel(id);
+      await rtdbDelFile(id);
       revokeDocUrl(id);
       saveMeta();
       renderAdmin();
@@ -3720,6 +4077,14 @@ function adminSettingsHtml() {
   </div>
 
   <div class="panel">
+    <div class="panel-head"><h3 class="adm-panel-head">${icon('lock')} Site Access Passcode</h3></div>
+    <label class="adm-switch"><input type="checkbox" id="stPassEnabled" ${s.sitePasscodeEnabled !== false ? 'checked' : ''} /><span>Require passcode when opening the site</span></label>
+    <label class="fld-label">Site passcode</label>
+    <input id="stPasscode" type="text" placeholder="e.g. 1234" value="${esc(s.sitePasscode || '1234')}" />
+    <p class="muted" style="font-size:12px;margin-top:8px">Synced across all devices via Firebase Realtime Database. Changing the passcode locks any active visitor sessions.</p>
+  </div>
+
+  <div class="panel">
     <div class="panel-head"><h3 class="adm-panel-head">${icon('shield')} Maintenance</h3></div>
     <label class="adm-switch"><input type="checkbox" id="stMaint" ${s.maintenanceMode ? 'checked' : ''} /><span>Enable maintenance mode (hides public site)</span></label>
     <label class="fld-label">Maintenance message</label>
@@ -3744,6 +4109,8 @@ function saveSettingsFromPage() {
   s.storageLimitBytes = Math.round(gb * 1024 * 1024 * 1024);
   s.showFeatured = !!($('#stShowFeatured') || {}).checked;
   s.showRecent = !!($('#stShowRecent') || {}).checked;
+  s.sitePasscodeEnabled = !!($('#stPassEnabled') || {}).checked;
+  s.sitePasscode = (($('#stPasscode') || {}).value || '').trim() || '1234';
   s.maintenanceMode = !!($('#stMaint') || {}).checked;
   s.maintenanceMessage = (($('#stMaintMsg') || {}).value || '').trim();
 
@@ -3782,6 +4149,8 @@ function syncRoute() {
   if (isAdmin) {
     $('#app').classList.add('hidden');
     $('#maintenancePage').classList.remove('on');
+    const lp = $('#siteLockPage');
+    if (lp) lp.classList.remove('on');
     $('#adminRoot').classList.add('on');
     renderAdmin();
   } else {
@@ -3862,6 +4231,8 @@ document.addEventListener('click', e => {
 
     case 'admin-login': doAdminLogin(); break;
     case 'admin-logout': adminLogout(); break;
+    case 'site-unlock': doSiteUnlock(); break;
+    case 'lock-site': lockSite(); break;
     case 'admin-tab':
       adminState.tab = t.dataset.tab;
       adminState.drawerOpen = false;
@@ -3960,17 +4331,46 @@ window.addEventListener('popstate', syncRoute);
 
   syncRoute();
 
-  if (!(meta && meta.seeded)) {
-    try { await ensureSeed(); } catch (_) {}
-    state.filters.sort = state.settings.defaultSort || 'date-desc';
-    if (!savedTheme) {
-      state.theme = state.settings.defaultTheme || 'light';
-      applyTheme();
-    }
-    if (!isAdminRoute() || adminState.authed) {
-      syncRoute();
+  const db = getRtdb();
+  let remoteLoaded = false;
+  if (db) {
+    try {
+      const snap = await Promise.race([
+        db.ref(`${RTDB_ROOT}/meta`).once('value'),
+        new Promise(res => setTimeout(() => res(null), 2500))
+      ]);
+      const val = snap && snap.val ? snap.val() : null;
+      if (val && val.seeded) {
+        const norm = normalizeRemoteMeta(val);
+        state.docs = norm.docs;
+        state.folders = norm.folders;
+        state.categories = norm.categories;
+        state.settings = norm.settings;
+        saveLocalMeta();
+        remoteLoaded = true;
+        _rtdbStatus = 'connected';
+      }
+    } catch (err) {
+      if (err && /permission/i.test(String(err.code || err.message || ''))) _rtdbStatus = 'denied';
     }
   }
+
+  if (!remoteLoaded && !(meta && meta.seeded)) {
+    try { await ensureSeed(); } catch (_) {}
+  } else if (!remoteLoaded && meta && meta.seeded) {
+    saveMeta(true);
+  }
+
+  state.filters.sort = state.settings.defaultSort || 'date-desc';
+  if (!savedTheme) {
+    state.theme = state.settings.defaultTheme || 'light';
+    applyTheme();
+  }
+  if (!isAdminRoute() || adminState.authed) {
+    syncRoute();
+  }
+
+  startRtdbSync();
 })();
 </script>
 </body>
